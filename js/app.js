@@ -1,6 +1,6 @@
 import { store, parseEpub, parseAudio, autoAnchors, makeMapper, headHold } from './lib.js';
 import { configureSync, focusSync, setPlayhead, resetSync, retrySync, runNext, onSyncChange, syncStatus, loadSync, liveSyncData, mergedAnchors, coveredAt, crashLog, device as syncDevice } from './sync.js';
-const BUILD = '2026-12-08b';
+const BUILD = '2026-12-08c';
 import { demoBook, DEMO_ID, DEMO_COVER, DEMO_SEC_PER_CHAR } from './demo.js';
 
 /* =========================================================

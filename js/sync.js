@@ -25,15 +25,18 @@ function setStatus(id, st) { status.set(id, st); try { localStorage.setItem('ir-
 // sync runs we keep a marker in localStorage and clear it whenever the page is hidden or unloaded
 // normally. A marker still set at the next start means the page was killed mid-sync: we then step
 // down to a lighter mode, and after the last mode we pause instead of crashing again and again.
-const LIVE = 'ir-sync-live', MODE = 'ir-sync-mode2', CRASHES = 'ir-sync-crashes';
+const LIVE = 'ir-sync-live', MODE = 'ir-sync-mode3', CRASHES = 'ir-sync-crashes';
 const MODES = [
-  { engine: 'v4', prefer: 'auto', winSec: 12, label: 'the standard speech engine' },     // GPU when available
-  { engine: 'v2', prefer: 'wasm', winSec: 10, label: 'compatibility mode' }              // older, smaller CPU runtime
+  // Listening windows are short because the model's working memory grows with them: measured on
+  // the CPU runtime, 6 s or less adds nothing beyond the loaded model (~214 MB); 10 s adds ~100 MB,
+  // which iPhones did not survive.
+  { engine: 'v4', prefer: 'auto', winSec: 6, label: 'the standard speech engine' },     // GPU when available
+  { engine: 'v2', prefer: 'wasm', winSec: 5, label: 'compatibility mode' }              // older, smaller CPU runtime
 ];
 export let syncMode = 0; export let lastCrash = null;
 export function crashLog() { try { return JSON.parse(localStorage.getItem(CRASHES) || '[]'); } catch (e) { return []; } }
 try {
-  localStorage.removeItem('ir-sync-mode'); // modes from the previous version don't carry over
+  localStorage.removeItem('ir-sync-mode'); localStorage.removeItem('ir-sync-mode2'); // modes from previous versions don't carry over
   syncMode = Math.min(MODES.length, +(localStorage.getItem(MODE) || 0));
   const l = JSON.parse(localStorage.getItem(LIVE) || 'null');
   localStorage.removeItem(LIVE);
@@ -55,7 +58,7 @@ function getWorker() {
   worker = new Worker(new URL('./sync-worker.js', import.meta.url), { type: 'module' });
   worker.onmessage = e => {
     const m = e.data;
-    if (m.type === 'stage') { if (job && !job.stopped) job.stageNow = m.text; return; }
+    if (m.type === 'stage') { if (job && !job.stopped) job.workerStage = m.text; return; }
     if (m.type === 'status') { if (job) setStatus(job.id, { ...syncStatus(job.id), state: m.frac >= 1 ? 'running' : 'model', text: m.text, modelFrac: m.frac }); if (m.device) device = m.device; return; }
     const p = pending.get(m.id); if (m.id === -1 && job) { job.fail(m.message); return; }
     if (!p) return; pending.delete(m.id);
@@ -103,7 +106,10 @@ document.addEventListener('visibilitychange', () => { if (job && !job.stopped &&
 
 class Job {
   constructor(meta, text, playhead) { this.id = meta.id; this.meta = meta; this.text = text; this.playhead = playhead || 0; this.stopped = false; this.blockSec = []; }
-  set stageNow(s) { this.stage = s; if (document.visibilityState !== 'hidden') markLive(this.id, s); }
+  // what the app and the speech engine were each doing, for the crash report
+  set stageNow(s) { this.mstage = s; this.pushStage(); }
+  set workerStage(s) { this.wstage = s; this.pushStage(); }
+  pushStage() { this.stage = (this.mstage || 'starting') + (this.wstage ? '; speech engine: ' + this.wstage : ''); if (document.visibilityState !== 'hidden') markLive(this.id, this.stage); }
   fail(msg) { this.stopped = true; clearLive(); setStatus(this.id, { state: 'error', pct: this.pct || 0, text: friendly(msg) }); lockScreen(false); if (job === this) job = null; }
   async start() {
     const id = this.id;

@@ -49,9 +49,9 @@ async function load() {
       try {
         stage('starting the speech model (' + engine + ', ' + opt.device + (opt.opts.dtype ? ' ' + opt.opts.dtype : '') + ')');
         model = await tf.AutoModelForCTC.from_pretrained(MODEL, { ...opt.opts, progress_callback });
-        // smoke test: one second of silence
-        stage('testing the speech model (' + engine + ', ' + opt.device + ')');
-        await run(new Float32Array(16000));
+        // smoke test at the full window length, so the model's working memory is reserved here
+        stage('testing the speech model (' + engine + ', ' + opt.device + ', ' + winSec + ' s windows)');
+        { const t = new Float32Array(winSec * 16000); for (let i = 0; i < t.length; i++) t[i] = Math.sin(i / 7) * 0.1; await run(t); }
         postMessage({ type: 'status', text: 'Speech model ready (' + opt.device + ')', frac: 1, device: opt.device });
         return;
       } catch (e) { lastErr = e; try { if (model && model.dispose) await model.dispose(); } catch (e2) {} model = null; }
@@ -75,7 +75,7 @@ onmessage = e => {
     queue = queue.then(async () => {
       try {
         await load();
-        stage('listening at ' + Math.round(m.t0) + ' s');
+        stage('listening at ' + Math.round(m.t0) + ' s (' + engine + ', ' + winSec + ' s windows)');
         const { logp, T, V } = await emissions(m.pcm, run, undefined, winSec);
         stage('matching words at ' + Math.round(m.t0) + ' s');
         const rec = greedyWords(logp, T, V, id2tok);

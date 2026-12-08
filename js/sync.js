@@ -20,6 +20,30 @@ export function syncStatus(id) {
 }
 function setStatus(id, st) { status.set(id, st); try { localStorage.setItem('ir-sync-' + id, JSON.stringify({ state: st.state === 'running' || st.state === 'model' ? 'paused' : st.state, pct: st.pct, text: st.text })); } catch (e) {} emit(id, st); }
 
+// ---- crash guard ----
+// If iOS closes the page while it is syncing (usually: out of memory), no event fires. So while a
+// sync runs we keep a marker in localStorage and clear it whenever the page is hidden or unloaded
+// normally. A marker still set at the next start means the page was killed mid-sync: we then step
+// down to a lighter mode, and after the last mode we pause instead of crashing again and again.
+const LIVE = 'ir-sync-live', MODE = 'ir-sync-mode';
+const MODES = [
+  { prefer: 'auto', winSec: 12, label: 'graphics chip' },   // GPU, short listening windows
+  { prefer: 'wasm', winSec: 10, label: 'low-memory mode' }   // CPU only: slower, smallest memory
+];
+export let syncMode = 0; export let lastCrash = null;
+try {
+  syncMode = Math.min(MODES.length, +(localStorage.getItem(MODE) || 0));
+  const l = JSON.parse(localStorage.getItem(LIVE) || 'null');
+  localStorage.removeItem(LIVE);
+  if (l && !l.clean) { lastCrash = l; syncMode = Math.min(MODES.length, Math.max(syncMode, (l.mode || 0) + 1)); localStorage.setItem(MODE, String(syncMode)); }
+} catch (e) {}
+function markLive(id, stage) { try { localStorage.setItem(LIVE, JSON.stringify({ id, stage, mode: syncMode, at: Date.now() })); } catch (e) {} }
+function markClean() { try { const l = JSON.parse(localStorage.getItem(LIVE) || 'null'); if (l && !l.clean) { l.clean = true; localStorage.setItem(LIVE, JSON.stringify(l)); } } catch (e) {} }
+function clearLive() { try { localStorage.removeItem(LIVE); } catch (e) {} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') markClean(); else if (job && !job.stopped) markLive(job.id, job.stage); });
+addEventListener('pagehide', markClean);
+const CRASH_STOP = 'Sync paused. The app closed twice while syncing, probably because this iPhone ran short of memory. Close other apps, then tap Try again.';
+
 let worker = null; let nextMsg = 1; const pending = new Map();
 function getWorker() {
   if (worker) return worker;
@@ -73,7 +97,8 @@ document.addEventListener('visibilitychange', () => { if (job && !job.stopped &&
 
 class Job {
   constructor(meta, text, playhead) { this.id = meta.id; this.meta = meta; this.text = text; this.playhead = playhead || 0; this.stopped = false; this.blockSec = []; }
-  fail(msg) { this.stopped = true; setStatus(this.id, { state: 'error', pct: this.pct || 0, text: friendly(msg) }); lockScreen(false); if (job === this) job = null; }
+  set stageNow(s) { this.stage = s; if (document.visibilityState !== 'hidden') markLive(this.id, s); }
+  fail(msg) { this.stopped = true; clearLive(); setStatus(this.id, { state: 'error', pct: this.pct || 0, text: friendly(msg) }); lockScreen(false); if (job === this) job = null; }
   async start() {
     const id = this.id;
     const words = this.text._words || (this.text._words = bookWords(this.text.sents));
@@ -81,15 +106,17 @@ class Job {
     this.file = await store.getBlob(id + '/audio');
     if (!this.file) return this.fail('The audiobook file is missing.');
     const dur = this.meta.audio.duration;
-    this.ix = /\.(m4b|m4a|mp4|aac)$/i.test(this.meta.audio.name || '') ? await mp4Index(this.file).catch(() => null) : null;
+    this.stageNow = 'reading the audiobook index';
+    this.ix =/\.(m4b|m4a|mp4|aac)$/i.test(this.meta.audio.name || '') ? await mp4Index(this.file).catch(() => null) : null;
     if (!this.ix) this.ix = { kind: 'other', duration: dur };
     this.nBlocks = Math.max(1, Math.ceil((dur - OVERLAP) / STEP));
     this.data = (await loadSync(this.meta, this.text)) || { v: 1, nWords: words.length, starts: new Float32Array(words.length).fill(NaN), ends: new Float32Array(words.length).fill(NaN), done: [] };
     if (this.data.nWords !== words.length) this.data = { v: 1, nWords: words.length, starts: new Float32Array(words.length).fill(NaN), ends: new Float32Array(words.length).fill(NaN), done: [] };
     const w = getWorker();
     w.postMessage({ type: 'book', words: words.map(x => x.w) });
-    w.postMessage({ type: 'load' });
-    this.report('model', 'Preparing the speech model…');
+    this.stageNow = 'loading the speech model';
+    w.postMessage({ type: 'load', prefer: MODES[syncMode].prefer, winSec: MODES[syncMode].winSec });
+    this.report('model', lastCrash ? 'The app closed while syncing last time, so it’s now using ' + MODES[syncMode].label + '. Preparing the speech model…' : 'Preparing the speech model…');
     lockScreen(true);
     while (!this.stopped) {
       const k = this.pick();
@@ -97,6 +124,7 @@ class Job {
       try { await this.runBlock(k); }
       catch (e) { console.error(e); if (this.stopped) return; return this.fail(e.message); }
     }
+    clearLive();
     if (!this.stopped) { this.report('done', 'Word-by-word sync complete'); lockScreen(false); }
     if (job === this) job = null;
     if (!this.stopped) runNext();
@@ -124,8 +152,10 @@ class Job {
     const w0 = wAt(map.timeToChar(t0)), w1 = wAt(map.timeToChar(t1));
     const pad = near ? 1200 : Math.max(4000, Math.round(this.words.length * 0.06));
     const lo = Math.max(0, w0 - pad), hi = Math.min(this.words.length, w1 + pad);
+    this.stageNow = 'decoding audio at ' + Math.round(t0) + ' s';
     const { pcm, t0: realT0 } = await decodeRange(this.file, this.ix, t0, t1);
     if (this.stopped) return;
+    this.stageNow = 'listening at ' + Math.round(t0) + ' s';
     const id = nextMsg++;
     const res = await new Promise((resolve, reject) => { pending.set(id, { res: resolve, rej: reject }); getWorker().postMessage({ type: 'block', id, pcm, t0: realT0, lo, hi, opts: { keepHead: k === 0, keepTail: k === this.nBlocks - 1 } }, [pcm.buffer]); });
     if (this.stopped) return;
@@ -152,7 +182,13 @@ export function focusSync(id, playhead) { wantId = id; wantPlayhead = playhead |
 export function setPlayhead(id, t) { if (job && job.id === id) job.playhead = t; }
 export function liveSyncData(id) { return job && job.id === id ? job.data : null; }
 export async function resetSync(id) { if (job && job.id === id) { job.stopped = true; job = null; } await store.putBlob(id + '/sync', null); status.delete(id); localStorage.removeItem('ir-sync-' + id); emit(id, null); runNext(); }
-export function stopSync(id) { if (job && job.id === id) { job.stopped = true; job = null; lockScreen(false); } }
+export function stopSync(id) { if (job && job.id === id) { job.stopped = true; job = null; clearLive(); lockScreen(false); } }
+// "Try again" after sync was paused: one more go in the lightest mode, keeping all progress
+export function retrySync(id) {
+  if (syncMode >= MODES.length) { syncMode = MODES.length - 1; try { localStorage.setItem(MODE, String(syncMode)); } catch (e) {} }
+  lastCrash = null; status.delete(id); try { localStorage.removeItem('ir-sync-' + id); } catch (e) {}
+  wantId = id; runNext();
+}
 let starting = false;
 export async function runNext() {
   if (starting || (job && !job.stopped && (!wantId || job.id === wantId))) return;
@@ -163,6 +199,7 @@ export async function runNext() {
     const cands = metas.filter(m => m.kind === 'immersive' && !m.demo && (syncStatus(m.id) || {}).state !== 'done');
     cands.sort((a, b) => (b.id === wantId) - (a.id === wantId) || (b.opened || 0) - (a.opened || 0));
     const m = cands[0]; if (!m) return;
+    if (syncMode >= MODES.length) { const s = syncStatus(m.id) || {}; if (s.text !== CRASH_STOP) setStatus(m.id, { state: 'error', pct: s.pct || 0, text: CRASH_STOP }); return; }
     const text = await store.getBlob(m.id + '/text'); if (!text) return;
     job = new Job(m, text, m.id === wantId ? wantPlayhead : (m.pos && m.pos.t) || 0);
     job.start();

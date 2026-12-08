@@ -1,5 +1,5 @@
 import { store, parseEpub, parseAudio, autoAnchors, makeMapper } from './lib.js';
-import { configureSync, focusSync, setPlayhead, resetSync, runNext, onSyncChange, syncStatus, loadSync, liveSyncData, mergedAnchors, coveredAt, device as syncDevice } from './sync.js';
+import { configureSync, focusSync, setPlayhead, resetSync, retrySync, runNext, onSyncChange, syncStatus, loadSync, liveSyncData, mergedAnchors, coveredAt, device as syncDevice } from './sync.js';
 import { demoBook, DEMO_ID, DEMO_COVER, DEMO_SEC_PER_CHAR } from './demo.js';
 
 /* =========================================================
@@ -810,7 +810,7 @@ function sheetAudio() {
       <div class="sync-bar"><div style="width:${pct}%"></div></div>
       <div class="explain" style="margin-top:8px">${esc(syncText(st))}</div>
       <div class="explain">The app listens to the audiobook on this iPhone and finds the moment each word is spoken, so long pauses and changes of pace stay in step. It does the part you're listening to first, all on this iPhone. Keep the app open to finish sooner.</div>
-      <button class="chip-btn" style="margin-top:10px" data-act="resync" data-id="${R.meta.id}">Redo sync from scratch</button>`; })() : ''}
+      ${st && st.state === 'error' ? `<button class="chip-btn" style="margin-top:10px;margin-right:8px" data-act="sync-retry" data-id="${R.meta.id}">Try again</button>` : ''}<button class="chip-btn" style="margin-top:10px" data-act="resync" data-id="${R.meta.id}">Redo sync from scratch</button>`; })() : ''}
   ` });
 }
 function sheetContents(tab) {
@@ -906,6 +906,7 @@ document.addEventListener('click', async e => {
     case 'book-menu': bookMenu(id); break;
     case 'pair': closeSheet(); resetCreate(); C.target = id; show('create'); break;
     case 'resync': openSheet('menu', { ui: screen !== 'reader', title: 'Redo sync?', html: `<div class="explain" style="margin:0 0 10px">The app will listen to the whole audiobook again and re-time every word. This can take a while for a long book.</div><div class="action-list"><button class="row-btn danger" data-act="resync-go" data-id="${id}">Redo sync</button><button class="row-btn" data-act="close-sheet">Cancel</button></div>` }); break;
+    case 'sync-retry': { retrySync(id); if (R && R.meta.id === id) focusSync(id, curTime()); rerenderSheet(); toast('Trying sync again'); break; }
     case 'resync-go': { closeSheet(); await resetSync(id); if (R && R.meta.id === id) focusSync(id, curTime()); toast('Sync restarted'); break; }
     case 'delete-ask': { const b = books.find(x => x.id === id); openSheet('menu', { ui: true, title: 'Remove book?', html: `<div class="explain" style="margin:0 0 10px">“${esc(b.title)}”, its audio, bookmarks and highlights will be deleted from this iPhone. Your original files aren't touched.</div><div class="action-list"><button class="row-btn danger" data-act="delete" data-id="${id}">Remove from this iPhone</button><button class="row-btn" data-act="close-sheet">Cancel</button></div>` }); break; }
     case 'delete': closeSheet(); await store.delBook(id); await store.delBlobsWithPrefix(id + '/'); if (coverURL.has(id)) { URL.revokeObjectURL(coverURL.get(id)); coverURL.delete(id); } await refreshBooks(); renderLibrary(); toast('Book removed'); break;

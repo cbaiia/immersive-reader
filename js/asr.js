@@ -2,10 +2,13 @@
 // test harness both pass in a `runModel(Float32Array) => Promise<{ data, T, V }>` function.
 export const SR = 16000;          // model sample rate
 export const FRAME = 0.02;        // seconds per output frame (conv stride 320 samples)
-const WIN = 30 * SR, HOP = 28 * SR, EDGE = Math.round(1 / FRAME); // 30 s windows, 2 s overlap
+const EDGE = Math.round(1 / FRAME); // windows overlap by 2 s; 1 s is trimmed from each inner edge
 
-// log-probabilities per frame for a PCM block: Float32Array(T*V)
-export async function emissions(pcm, runModel, onWindow = () => {}) {
+// log-probabilities per frame for a PCM block: Float32Array(T*V).
+// winSec: window length. The model's working memory grows with it (the attention part with its
+// square), so phones use short windows.
+export async function emissions(pcm, runModel, onWindow = () => {}, winSec = 12) {
+  const WIN = winSec * SR, HOP = (winSec - 2) * SR;
   const chunks = []; let V = 0, total = 0;
   for (let off = 0; off < pcm.length; off += HOP) {
     const seg = pcm.subarray(off, Math.min(pcm.length, off + WIN));

@@ -11,6 +11,7 @@ import { alignBlock } from './align.js';
 const TF = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
 const MODEL = 'Xenova/wav2vec2-base-960h';
 let model = null, Tensor = null, vocab = null, id2tok = [], book = null, loading = null;
+let prefer = 'auto', winSec = 12;
 
 async function load() {
   if (model) return;
@@ -27,7 +28,7 @@ async function load() {
     for (const [k, v] of Object.entries(vocab)) id2tok[v] = k;
     // GPU when available (iOS 26+), otherwise CPU. 4-bit weights: smallest download and, in testing, the most accurate.
     const tries = [];
-    if (self.navigator && navigator.gpu) tries.push({ device: 'webgpu', dtype: 'q4f16' }, { device: 'webgpu', dtype: 'fp16' });
+    if (prefer !== 'wasm' && self.navigator && navigator.gpu) tries.push({ device: 'webgpu', dtype: 'q4f16' }, { device: 'webgpu', dtype: 'fp16' });
     tries.push({ device: 'wasm', dtype: 'q4' });
     let lastErr;
     for (const opt of tries) {
@@ -37,7 +38,7 @@ async function load() {
         await run(new Float32Array(16000));
         postMessage({ type: 'status', text: 'Speech model ready (' + opt.device + ')', frac: 1, device: opt.device });
         return;
-      } catch (e) { lastErr = e; model = null; }
+      } catch (e) { lastErr = e; try { if (model && model.dispose) await model.dispose(); } catch (e2) {} model = null; }
     }
     throw lastErr || new Error('Could not load the speech model');
   })();
@@ -53,12 +54,12 @@ let queue = Promise.resolve();
 onmessage = e => {
   const m = e.data;
   if (m.type === 'book') { book = m.words.map(w => ({ w })); return; }
-  if (m.type === 'load') { queue = queue.then(() => load().catch(err => postMessage({ type: 'error', id: -1, message: String(err && err.message || err) }))); return; }
+  if (m.type === 'load') { if (m.prefer) prefer = m.prefer; if (m.winSec) winSec = m.winSec; queue = queue.then(() => load().catch(err => postMessage({ type: 'error', id: -1, message: String(err && err.message || err) }))); return; }
   if (m.type === 'block') {
     queue = queue.then(async () => {
       try {
         await load();
-        const { logp, T, V } = await emissions(m.pcm, run);
+        const { logp, T, V } = await emissions(m.pcm, run, undefined, winSec);
         const rec = greedyWords(logp, T, V, id2tok);
         let r = alignBlock(book, m.lo, m.hi, rec, logp, V, T, vocab, forceAlign, m.t0, FRAME, m.opts);
         // the estimate of where we are in the book was off: look through the whole book instead

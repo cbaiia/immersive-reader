@@ -65,7 +65,9 @@ onmessage = e => {
         // the estimate of where we are in the book was off: look through the whole book instead
         if (r.matched < 12 && rec.length >= 40 && (m.lo > 0 || m.hi < book.length)) {
           const r2 = alignBlock(book, 0, book.length, rec, logp, V, T, vocab, forceAlign, m.t0, FRAME, m.opts);
-          if (r2.matched > r.matched) r = r2;
+          // accept a relocation only if a good share of what was heard really is there; otherwise a
+          // few common phrases (e.g. the title read in the closing credits) get pinned to random places
+          if (r2.matched > r.matched && r2.matched >= Math.max(12, rec.length * 0.3)) r = r2;
         }
         postMessage({ type: 'result', id: m.id, words: r.words, matched: r.matched, recognized: rec.length });
       } catch (err) {

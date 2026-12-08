@@ -967,8 +967,22 @@ document.addEventListener('input', e => {
   if (k === 'search') { R.q = e.target.value; $('search-res').innerHTML = searchResults(R.q); }
 });
 
-$('file-ebook').addEventListener('change', e => { const f = e.target.files[0]; if (f) { C.eb = f; C.err = null; renderCreate(); } e.target.value = ''; });
-$('file-audio').addEventListener('change', e => { const f = e.target.files[0]; if (f) { C.au = f; C.err = null; renderCreate(); } e.target.value = ''; });
+/* iOS greys out .m4b under an audio "accept" filter, so both pickers accept any file
+   and we route each file to the ebook or audiobook slot by what it actually is. */
+async function kindOf(f, fallback) {
+  if (/\.epub$/i.test(f.name) || f.type === 'application/epub+zip') return 'eb';
+  if (/\.(m4b|m4a|mp4|mp3|aac)$/i.test(f.name) || /^(audio|video)\//.test(f.type)) return 'au';
+  try { const b = new Uint8Array(await f.slice(0, 12).arrayBuffer()); if (b[0] === 0x50 && b[1] === 0x4b) return 'eb'; if (String.fromCharCode(b[4], b[5], b[6], b[7]) === 'ftyp' || (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) || (b[0] === 0xff && (b[1] & 0xe0) === 0xe0)) return 'au'; } catch (e) {}
+  return fallback;
+}
+async function onPicked(e, fallback) {
+  const files = [...e.target.files]; e.target.value = '';
+  if (!files.length) return;
+  for (const f of files) C[await kindOf(f, fallback)] = f;
+  C.err = null; renderCreate();
+}
+$('file-ebook').addEventListener('change', e => onPicked(e, 'eb'));
+$('file-audio').addEventListener('change', e => onPicked(e, 'au'));
 
 /* ---------- text size, keeping your place ---------- */
 function keepPlace(fn) {

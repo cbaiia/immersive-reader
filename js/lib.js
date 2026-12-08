@@ -13,17 +13,29 @@ function db() {
       if (!d.objectStoreNames.contains('books')) d.createObjectStore('books', { keyPath: 'id' });
       if (!d.objectStoreNames.contains('blobs')) d.createObjectStore('blobs');
     };
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
+    r.onsuccess = () => {
+      const d = r.result;
+      // iOS closes the connection when the app sits in the background; open a fresh one next time
+      d.onclose = () => { if (_db === p) _db = null; };
+      d.onversionchange = () => { d.close(); if (_db === p) _db = null; };
+      res(d);
+    };
+    r.onerror = () => { if (_db === p) _db = null; rej(r.error); };
   });
-  return _db;
+  const p = _db;
+  return p;
 }
-function tx(store, mode, fn) {
+// a closed or closing connection throws InvalidStateError (or a "closing" message): reopen and retry
+const stale = e => e && (e.name === 'InvalidStateError' || /clos/i.test(e.message || ''));
+function tx(store, mode, fn, retry = 2) {
   return db().then(d => new Promise((res, rej) => {
     const t = d.transaction(store, mode); const s = t.objectStore(store);
     let out; const r = fn(s); if (r) r.onsuccess = () => { out = r.result; };
     t.oncomplete = () => res(out); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error('Storage aborted'));
-  }));
+  })).catch(e => {
+    if (retry > 0 && stale(e)) { try { _db && _db.then(d => d.close(), () => {}); } catch (x) {} _db = null; return tx(store, mode, fn, retry - 1); }
+    throw e;
+  });
 }
 export const store = {
   allBooks: () => tx('books', 'readonly', s => s.getAll()),

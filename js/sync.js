@@ -130,11 +130,21 @@ class Job {
     w.postMessage({ type: 'load', ...MODES[syncMode] });
     this.report('model', lastCrash ? 'The app closed last time while ' + (lastCrash.stage || 'syncing') + ', so it’s now using ' + MODES[syncMode].label + '. Preparing the speech model…' : 'Preparing the speech model…');
     lockScreen(true);
+    let tries = 0;
     while (!this.stopped) {
       const k = this.pick();
       if (k < 0) break;
-      try { await this.runBlock(k); }
-      catch (e) { console.error(e); if (this.stopped) return; return this.fail(e.message); }
+      try { await this.runBlock(k); tries = 0; }
+      catch (e) {
+        console.error(e); if (this.stopped) return;
+        // storage or file reads can fail after iOS suspends the app: reopen the audiobook and carry on
+        if (++tries <= 3 && !/memory|allocation/i.test(e.message || '')) {
+          await new Promise(r => setTimeout(r, 1000 * tries));
+          const f = await store.getBlob(id + '/audio').catch(() => null); if (f) this.file = f;
+          continue;
+        }
+        return this.fail(e.message);
+      }
     }
     clearLive();
     if (!this.stopped) { this.report('done', 'Word-by-word sync complete'); lockScreen(false); }

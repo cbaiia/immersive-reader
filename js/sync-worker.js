@@ -41,7 +41,7 @@ async function load() {
     if (engine === 'v2') tries.push({ device: 'wasm', opts: { quantized: true } });
     else {
       // GPU when available (iOS 26+), otherwise CPU. 4-bit weights: smallest download and, in testing, the most accurate.
-      if (prefer !== 'wasm' && self.navigator && navigator.gpu) tries.push({ device: 'webgpu', opts: { device: 'webgpu', dtype: 'q4f16' } }, { device: 'webgpu', opts: { device: 'webgpu', dtype: 'fp16' } });
+      if (prefer !== 'wasm' && self.navigator && navigator.gpu) tries.push({ device: 'webgpu', opts: { device: 'webgpu', dtype: 'q4f16' } }); // no larger fp16 retry: on iPhone it ran out of memory
       tries.push({ device: 'wasm', opts: { device: 'wasm', dtype: 'q4' } });
     }
     let lastErr;

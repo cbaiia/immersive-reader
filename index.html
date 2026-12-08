@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Immersive">
+<meta name="theme-color" content="#f7f4ef">
+<title>Immersive Reader</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=EB+Garamond:ital,wght@0,400;0,600;1,400&family=Figtree:wght@400;500;600;700&family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,600;1,7..72,400&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <section id="home" class="screen ui-screen" hidden></section>
+  <section id="library" class="screen ui-screen" hidden></section>
+  <section id="create" class="screen ui-screen" hidden></section>
+
+  <section id="reader" class="screen" hidden>
+    <header class="r-top">
+      <button class="r-back" data-act="home" aria-label="Back to Home"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>Home</button>
+      <div class="r-title" id="r-title"></div>
+      <button class="icon-btn" data-act="sheet-contents" aria-label="Contents, bookmarks and search"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="9" y1="6" x2="20" y2="6"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="18" x2="20" y2="18"/><circle cx="4.5" cy="6" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><circle cx="4.5" cy="18" r="1" fill="currentColor"/></svg></button>
+      <button class="icon-btn" data-act="bookmark" aria-label="Bookmark"><svg id="bm-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M6 3h12v18l-6-4.2L6 21z"/></svg></button>
+      <button class="aa-btn" data-act="sheet-display" aria-label="Display settings">Aa</button>
+    </header>
+    <div class="seg-wrap" id="mode-wrap"><div class="seg" id="mode-seg"></div></div>
+    <button class="sync-chip" id="sync-chip" data-act="sync-info" hidden></button>
+
+    <div class="r-text-wrap" id="text-wrap">
+      <div class="r-text" id="text"></div>
+      <div class="fade-top"></div><div class="fade-bot"></div>
+      <div class="skip-fx" id="skip-fx" hidden></div>
+      <div class="pinch-fx" id="pinch-fx" hidden></div>
+      <button class="return-btn" id="return-btn" data-act="return" hidden><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 13 12 18 17 13"/><polyline points="7 6 12 11 17 6"/></svg>Return to narration</button>
+    </div>
+
+    <div class="r-listen" id="listen-view" hidden>
+      <div class="cover big" id="listen-cover"></div>
+      <div class="l-meta"><div class="l-ch" id="listen-ch"></div><div class="l-by" id="listen-by"></div></div>
+      <div class="l-line" id="listen-line"></div>
+    </div>
+
+    <div class="player" id="player">
+      <div class="p-row"><span class="p-ch" id="p-ch"></span><span class="num" id="p-left"></span></div>
+      <div class="seek" id="seek" role="slider" aria-label="Position in chapter" tabindex="0">
+        <div class="seek-track"></div><div class="seek-fill" id="seek-fill"></div><div class="seek-knob" id="seek-knob"></div>
+      </div>
+      <div class="p-row sub num"><span id="p-el"></span><span id="p-info"></span></div>
+      <div class="p-ctrls">
+        <button class="p-side" data-act="sheet-audio" id="sleep-btn" aria-label="Sleep timer"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg><span class="num" id="sleep-lbl"></span></button>
+        <button class="p-skip" data-act="back" aria-label="Skip back"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg><span id="back-val"></span></button>
+        <button class="p-play" data-act="play" id="play-btn" aria-label="Play"></button>
+        <button class="p-skip" data-act="fwd" aria-label="Skip forward"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg><span id="fwd-val"></span></button>
+        <button class="p-side speed" data-act="sheet-audio" id="speed-btn" aria-label="Playback speed"></button>
+      </div>
+    </div>
+
+    <div class="read-foot" id="read-foot" hidden>
+      <div class="rf-prog"><div class="rf-lbl" id="rf-lbl"></div><div class="bar"><div id="rf-bar"></div></div></div>
+      <button class="pill-btn" data-act="listen-here" id="listen-here"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M6 3.5v17l15-8.5z"/></svg>Listen from here</button>
+    </div>
+  </section>
+
+  <nav class="tabs" id="tabs" hidden>
+    <div class="tabs-in">
+      <button data-act="go-home" id="tab-home"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Home</button>
+      <button data-act="go-library" id="tab-library"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="3" y="4" width="5" height="16" rx="1"/><rect x="10" y="4" width="5" height="16" rx="1"/><path d="m17 5.5 3.6 14"/></svg>Library</button>
+      <button data-act="go-create" id="tab-create"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><polyline points="7 8 12 3 17 8"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>Import</button>
+    </div>
+  </nav>
+
+  <div class="dim" id="dim"></div>
+  <div class="sheet-wrap" id="sheet-wrap" aria-hidden="true">
+    <div class="backdrop" data-act="close-sheet"></div>
+    <div class="sheet" id="sheet" role="dialog" aria-modal="true">
+      <div class="grab"></div>
+      <div class="sheet-head"><h3 id="sheet-title"></h3><button class="chip-btn" data-act="close-sheet">Done</button></div>
+      <div id="sheet-body"></div>
+    </div>
+  </div>
+  <div class="toast" id="toast" hidden></div>
+  <!-- no accept filter on the ebook picker: iOS sometimes greys out .epub files when one is set -->
+  <input type="file" id="file-ebook" hidden>
+  <input type="file" id="file-audio" accept="audio/*,.m4b,.m4a,.mp3,.aac" hidden>
+</div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

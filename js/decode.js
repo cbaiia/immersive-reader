@@ -60,19 +60,31 @@ export async function mp4Index(file) {
     const asc = esds && parseEsds(dv, esds);
     if (!asc) return null;
     const stts = child(dv, stbl, 'stts'), stsz = child(dv, stbl, 'stsz'), stsc = child(dv, stbl, 'stsc'), stco = child(dv, stbl, 'stco') || child(dv, stbl, 'co64');
+    // Kept small for long books (a 28-hour book has 4.4 million AAC frames): frame sizes as 16-bit
+    // when they fit, times computed from the frame number when every frame has the same length,
+    // and byte offsets stored once per chunk instead of once per frame.
     const count = dv.getUint32(stsz.body + 8), fixed = dv.getUint32(stsz.body + 4);
-    const sizes = new Uint32Array(count); for (let i = 0; i < count; i++) sizes[i] = fixed || dv.getUint32(stsz.body + 12 + i * 4);
-    const times = new Float32Array(count + 1); /* seconds; float32 is precise to ~8 ms even at 30 h */ { let s = 0, t = 0; const n = dv.getUint32(stts.body + 4); for (let e = 0; e < n; e++) { const c = dv.getUint32(stts.body + 8 + e * 8), d = dv.getUint32(stts.body + 12 + e * 8); for (let k = 0; k < c && s < count; k++) { times[s++] = t / ts; t += d; } } times[count] = t / ts; }
+    let big = false; if (!fixed) for (let i = 0; i < count; i++) if (dv.getUint32(stsz.body + 12 + i * 4) > 65535) { big = true; break; }
+    const sizes = fixed ? null : (big ? new Uint32Array(count) : new Uint16Array(count));
+    if (sizes) for (let i = 0; i < count; i++) sizes[i] = dv.getUint32(stsz.body + 12 + i * 4);
+    const nStts = dv.getUint32(stts.body + 4);
+    let times = null, delta = 0, total = 0;
+    if (nStts === 1) { delta = dv.getUint32(stts.body + 12) / ts; total = Math.min(count, dv.getUint32(stts.body + 8)) * delta; }
+    else { times = new Float32Array(count + 1); /* seconds; float32 is precise to ~8 ms even at 30 h */ let s = 0, t = 0; for (let e = 0; e < nStts; e++) { const c = dv.getUint32(stts.body + 8 + e * 8), d = dv.getUint32(stts.body + 12 + e * 8); for (let k = 0; k < c && s < count; k++) { times[s++] = t / ts; t += d; } } times[count] = t / ts; total = times[count]; }
     const co64 = stco.type === 'co64', nC = dv.getUint32(stco.body + 4);
     const sc = []; const nsc = dv.getUint32(stsc.body + 4); for (let i = 0; i < nsc; i++) sc.push([dv.getUint32(stsc.body + 8 + i * 12), dv.getUint32(stsc.body + 12 + i * 12)]);
-    const offs = file.size < 4e9 ? new Uint32Array(count) : new Float64Array(count); let s = 0, si = 0;
+    const chunkOff = new Float64Array(nC), chunkFirst = new Uint32Array(nC); let s = 0, si = 0, used = 0;
     for (let c = 0; c < nC && s < count; c++) {
       while (si + 1 < sc.length && c + 1 >= sc[si + 1][0]) si++;
-      let o = co64 ? Number(dv.getBigUint64(stco.body + 8 + c * 8)) : dv.getUint32(stco.body + 8 + c * 4);
-      for (let k = 0; k < sc[si][1] && s < count; k++) { offs[s] = o; o += sizes[s]; s++; }
+      chunkOff[c] = co64 ? Number(dv.getBigUint64(stco.body + 8 + c * 8)) : dv.getUint32(stco.body + 8 + c * 4);
+      chunkFirst[c] = s; used = c + 1; s += sc[si][1];
     }
+    const nCh = used;
+    const size = i => fixed || sizes[i];
+    const time = i => times ? times[Math.min(i, count)] : Math.min(i, count) * delta;
+    const off = i => { let lo = 0, hi = nCh - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (chunkFirst[m] <= i) lo = m; else hi = m - 1; } let o = chunkOff[lo]; for (let k = chunkFirst[lo]; k < i; k++) o += size(k); return o; };
     const aot = asc[0] >> 3;
-    return { kind: 'mp4', asc, aot, rate, channels, times, offs, sizes, count, duration: times[count] };
+    return { kind: 'mp4', asc, aot, rate, channels, count, duration: total, size, time, off };
   }
   return null;
 }
@@ -95,7 +107,7 @@ async function decodeWebCodecs(file, ix, i0, i1) {
   const cfg = { codec, sampleRate: ix.rate, numberOfChannels: ix.channels, description: ix.asc };
   const sup = await AudioDecoder.isConfigSupported(cfg).catch(() => null);
   if (!sup || !sup.supported) throw new Error('webcodecs-unsupported');
-  const lo = ix.offs[i0], hi = ix.offs[i1 - 1] + ix.sizes[i1 - 1];
+  const { offs, sizes } = frameTable(ix, i0, i1), lo = offs[0], hi = offs[offs.length - 1] + sizes[sizes.length - 1];
   const bytes = new Uint8Array(await file.slice(lo, hi).arrayBuffer());
   const parts = []; let rate = ix.rate; let err = null;
   const dec = new AudioDecoder({
@@ -109,8 +121,8 @@ async function decodeWebCodecs(file, ix, i0, i1) {
   });
   dec.configure(cfg);
   for (let i = i0; i < i1; i++) {
-    const o = ix.offs[i] - lo;
-    dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(ix.times[i] * 1e6), duration: Math.round((ix.times[i + 1] - ix.times[i]) * 1e6), data: bytes.subarray(o, o + ix.sizes[i]) }));
+    const o = offs[i - i0] - lo;
+    dec.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(ix.time(i) * 1e6), duration: Math.round((ix.time(i + 1) - ix.time(i)) * 1e6), data: bytes.subarray(o, o + sizes[i - i0]) }));
   }
   await dec.flush(); dec.close();
   if (err) throw err;
@@ -122,27 +134,33 @@ async function decodeWebCodecs(file, ix, i0, i1) {
 const RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 let actx = null;
 async function decodeAdts(file, ix, i0, i1) {
-  const lo = ix.offs[i0], hi = ix.offs[i1 - 1] + ix.sizes[i1 - 1];
+  const { offs, sizes } = frameTable(ix, i0, i1), lo = offs[0], hi = offs[offs.length - 1] + sizes[sizes.length - 1];
   const bytes = new Uint8Array(await file.slice(lo, hi).arrayBuffer());
   const fi = Math.max(0, RATES.indexOf(ix.rate)); const ch = ix.channels; const prof = (ix.aot || 2) - 1;
-  let total = 0; for (let i = i0; i < i1; i++) total += ix.sizes[i] + 7;
+  let total = 0; for (let i = 0; i < sizes.length; i++) total += sizes[i] + 7;
   const out = new Uint8Array(total); let p = 0;
-  for (let i = i0; i < i1; i++) {
-    const len = ix.sizes[i] + 7;
+  for (let j = 0; j < sizes.length; j++) {
+    const len = sizes[j] + 7;
     out[p] = 0xff; out[p + 1] = 0xf1; out[p + 2] = (prof << 6) | (fi << 2) | (ch >> 2); out[p + 3] = ((ch & 3) << 6) | (len >> 11);
     out[p + 4] = (len >> 3) & 0xff; out[p + 5] = ((len & 7) << 5) | 0x1f; out[p + 6] = 0xfc;
-    const o = ix.offs[i] - lo; out.set(bytes.subarray(o, o + ix.sizes[i]), p + 7); p += len;
+    const o = offs[j] - lo; out.set(bytes.subarray(o, o + sizes[j]), p + 7); p += len;
   }
   actx = actx || new (window.AudioContext || window.webkitAudioContext)();
   const buf = await actx.decodeAudioData(out.buffer);
-  return { parts: [{ ts: ix.times[i0] * 1e6, mono: mixDown(buf) }], rate: buf.sampleRate };
+  return { parts: [{ ts: ix.time(i0) * 1e6, mono: mixDown(buf) }], rate: buf.sampleRate };
+}
+// byte offset and size of frames i0..i1-1
+function frameTable(ix, i0, i1) {
+  const n = i1 - i0, offs = new Float64Array(n), sizes = new Uint32Array(n);
+  for (let j = 0; j < n; j++) { sizes[j] = ix.size(i0 + j); offs[j] = ix.off(i0 + j); }
+  return { offs, sizes };
 }
 function mixDown(buf) { const n = buf.length, m = new Float32Array(n); for (let c = 0; c < buf.numberOfChannels; c++) { const d = buf.getChannelData(c); for (let k = 0; k < n; k++) m[k] += d[k] / buf.numberOfChannels; } return m; }
 
 // Decode [t0, t1) seconds → { pcm: Float32Array @16 kHz, t0: actual start seconds }
 export async function decodeRange(file, ix, t0, t1) {
   if (ix && ix.kind === 'mp4') {
-    const find = t => { let lo = 0, hi = ix.count; while (lo < hi) { const m = (lo + hi) >> 1; if (ix.times[m] < t) lo = m + 1; else hi = m; } return lo; };
+    const find = t => { let lo = 0, hi = ix.count; while (lo < hi) { const m = (lo + hi) >> 1; if (ix.time(m) < t) lo = m + 1; else hi = m; } return lo; };
     let i0 = Math.max(0, find(t0) - 2), i1 = Math.min(ix.count, find(t1) + 1);
     if (i1 <= i0) return { pcm: new Float32Array(0), t0 };
     let r;
@@ -150,7 +168,7 @@ export async function decodeRange(file, ix, t0, t1) {
       try { r = await decodeWebCodecs(file, ix, i0, i1); } catch (e) { ix.noWebCodecs = true; }
     }
     if (!r) r = await decodeAdts(file, ix, i0, i1);
-    const start = r.parts.length ? r.parts[0].ts / 1e6 : ix.times[i0];
+    const start = r.parts.length ? r.parts[0].ts / 1e6 : ix.time(i0);
     let n = 0; for (const p of r.parts) n += p.mono.length;
     const mono = new Float32Array(n); let o = 0; for (const p of r.parts) { mono.set(p.mono, o); o += p.mono.length; }
     return { pcm: resampleTo16k(mono, r.rate), t0: start };

@@ -8,33 +8,49 @@
 import { emissions, greedyWords, forceAlign, FRAME } from './asr.js';
 import { alignBlock } from './align.js';
 
-const TF = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
+// Two speech engines. 'v4' (current transformers.js): GPU when available, 4-bit weights. 'v2'
+// (transformers.js 2.17, an older and smaller CPU runtime, 8-bit weights): the fallback for phones
+// where the current runtime is closed by iOS for using too much memory.
+const ENGINES = {
+  v4: 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2',
+  v2: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2'
+};
 const MODEL = 'Xenova/wav2vec2-base-960h';
 let model = null, Tensor = null, vocab = null, id2tok = [], book = null, loading = null;
-let prefer = 'auto', winSec = 12;
+let prefer = 'auto', winSec = 12, engine = 'v4';
+// what the worker is doing right now, so a crash report can say where it stopped
+const stage = text => postMessage({ type: 'stage', text });
 
 async function load() {
   if (model) return;
   if (loading) return loading;
   loading = (async () => {
-    const tf = await import(TF);
+    stage('downloading the speech engine (' + engine + ')');
+    const tf = await import(ENGINES[engine]);
     Tensor = tf.Tensor;
     tf.env.allowLocalModels = false;
+    try { tf.env.backends.onnx.wasm.numThreads = 1; } catch (e) {}
     const files = new Map();
     const progress_callback = p => {
       if (p.status === 'progress' && p.total) { files.set(p.file, [p.loaded, p.total]); let a = 0, b = 0; for (const [x, y] of files.values()) { a += x; b += y; } postMessage({ type: 'status', text: a / b > 0.999 ? 'Preparing the speech model…' : `Downloading the speech model (one time, ${Math.round(b / 1e6)} MB)`, frac: a / b }); }
     };
+    stage('downloading the word list');
     vocab = await (await fetch(`https://huggingface.co/${MODEL}/resolve/main/vocab.json`)).json();
     for (const [k, v] of Object.entries(vocab)) id2tok[v] = k;
-    // GPU when available (iOS 26+), otherwise CPU. 4-bit weights: smallest download and, in testing, the most accurate.
     const tries = [];
-    if (prefer !== 'wasm' && self.navigator && navigator.gpu) tries.push({ device: 'webgpu', dtype: 'q4f16' }, { device: 'webgpu', dtype: 'fp16' });
-    tries.push({ device: 'wasm', dtype: 'q4' });
+    if (engine === 'v2') tries.push({ device: 'wasm', opts: { quantized: true } });
+    else {
+      // GPU when available (iOS 26+), otherwise CPU. 4-bit weights: smallest download and, in testing, the most accurate.
+      if (prefer !== 'wasm' && self.navigator && navigator.gpu) tries.push({ device: 'webgpu', opts: { device: 'webgpu', dtype: 'q4f16' } }, { device: 'webgpu', opts: { device: 'webgpu', dtype: 'fp16' } });
+      tries.push({ device: 'wasm', opts: { device: 'wasm', dtype: 'q4' } });
+    }
     let lastErr;
     for (const opt of tries) {
       try {
-        model = await tf.AutoModelForCTC.from_pretrained(MODEL, { ...opt, progress_callback });
+        stage('starting the speech model (' + engine + ', ' + opt.device + (opt.opts.dtype ? ' ' + opt.opts.dtype : '') + ')');
+        model = await tf.AutoModelForCTC.from_pretrained(MODEL, { ...opt.opts, progress_callback });
         // smoke test: one second of silence
+        stage('testing the speech model (' + engine + ', ' + opt.device + ')');
         await run(new Float32Array(16000));
         postMessage({ type: 'status', text: 'Speech model ready (' + opt.device + ')', frac: 1, device: opt.device });
         return;
@@ -54,12 +70,14 @@ let queue = Promise.resolve();
 onmessage = e => {
   const m = e.data;
   if (m.type === 'book') { book = m.words.map(w => ({ w })); return; }
-  if (m.type === 'load') { if (m.prefer) prefer = m.prefer; if (m.winSec) winSec = m.winSec; queue = queue.then(() => load().catch(err => postMessage({ type: 'error', id: -1, message: String(err && err.message || err) }))); return; }
+  if (m.type === 'load') { if (m.prefer) prefer = m.prefer; if (m.winSec) winSec = m.winSec; if (m.engine) engine = m.engine; queue = queue.then(() => load().catch(err => postMessage({ type: 'error', id: -1, message: String(err && err.message || err) }))); return; }
   if (m.type === 'block') {
     queue = queue.then(async () => {
       try {
         await load();
+        stage('listening at ' + Math.round(m.t0) + ' s');
         const { logp, T, V } = await emissions(m.pcm, run, undefined, winSec);
+        stage('matching words at ' + Math.round(m.t0) + ' s');
         const rec = greedyWords(logp, T, V, id2tok);
         let r = alignBlock(book, m.lo, m.hi, rec, logp, V, T, vocab, forceAlign, m.t0, FRAME, m.opts);
         // the estimate of where we are in the book was off: look through the whole book instead

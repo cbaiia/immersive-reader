@@ -1,5 +1,6 @@
-import { store, parseEpub, parseAudio, autoAnchors, makeMapper } from './lib.js';
-import { configureSync, focusSync, setPlayhead, resetSync, retrySync, runNext, onSyncChange, syncStatus, loadSync, liveSyncData, mergedAnchors, coveredAt, device as syncDevice } from './sync.js';
+import { store, parseEpub, parseAudio, autoAnchors, makeMapper, headHold } from './lib.js';
+import { configureSync, focusSync, setPlayhead, resetSync, retrySync, runNext, onSyncChange, syncStatus, loadSync, liveSyncData, mergedAnchors, coveredAt, crashLog, device as syncDevice } from './sync.js';
+const BUILD = '2026-12-08b';
 import { demoBook, DEMO_ID, DEMO_COVER, DEMO_SEC_PER_CHAR } from './demo.js';
 
 /* =========================================================
@@ -128,7 +129,7 @@ function metaPosInfo(b) {
   const c = mc.list[i]; const frac = clamp((x - c.a) / Math.max(0.001, c.b - c.a), 0, 1);
   return { i, n: mc.list.length, ch: c, frac, leftSec: mc.kind === 't' ? (c.b - x) / (S.speed || 1) : null, kind: mc.kind };
 }
-const allAnchors = b => b.anchors && b.anchors.length >= 2 ? b.anchors : [[0, 0], [1, 1]];
+const allAnchors = b => b.anchors && b.anchors.length >= 2 ? (b.demo ? b.anchors : headHold(b.anchors)) : [[0, 0], [1, 1]];
 
 /* =========================================================
    navigation
@@ -810,6 +811,7 @@ function sheetAudio() {
       <div class="sync-bar"><div style="width:${pct}%"></div></div>
       <div class="explain" style="margin-top:8px">${esc(syncText(st))}</div>
       <div class="explain">The app listens to the audiobook on this iPhone and finds the moment each word is spoken, so long pauses and changes of pace stay in step. It does the part you're listening to first, all on this iPhone. Keep the app open to finish sooner.</div>
+      ${(() => { const c = crashLog(); if (!c.length) return ''; const fmt = x => new Date(x.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); return `<div class="explain" style="margin-top:8px"><b>Crash report</b> (send a screenshot of this): ${c.map(x => esc(fmt(x) + ' · mode ' + x.mode + ' · ' + (x.stage || 'unknown step'))).join('<br>')}<br>${esc(c[c.length - 1].ua || '')} · build ${BUILD}</div>`; })()}
       ${st && st.state === 'error' ? `<button class="chip-btn" style="margin-top:10px;margin-right:8px" data-act="sync-retry" data-id="${R.meta.id}">Try again</button>` : ''}<button class="chip-btn" style="margin-top:10px" data-act="resync" data-id="${R.meta.id}">Redo sync from scratch</button>`; })() : ''}
   ` });
 }

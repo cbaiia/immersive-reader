@@ -410,9 +410,19 @@ export function cleanAnchors(list, keep) {
   for (const p of a) { if (out.length && (p[1] < out[out.length - 1][1] || p[0] === out[out.length - 1][0])) { if (p === keep) out[out.length - 1] = p; continue; } out.push(p); }
   return out;
 }
+// Opening credits are narrated but not in the ebook, and front matter (contents, copyright) is in
+// the ebook but not narrated. When the first matched chapter starts within 3 minutes, wait on its
+// first word during the credits instead of sweeping through the contents pages.
+export function headHold(anchors) {
+  const A = anchors;
+  if (A.length < 3 || A[0][0] !== 0 || A[0][1] !== 0) return A;
+  const [c1, t1] = A[1];
+  if (!(c1 > 0) || !(t1 > 0) || t1 > 180) return A;
+  return [[c1, 0], [c1 + 1, t1]].concat(A.slice(2));
+}
 export function makeMapper(anchors) {
   const A = anchors.length >= 2 ? anchors : [[0, 0], [1, 1]];
   const seg = (arr, x, k) => { let lo = 0, hi = arr.length - 2; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (arr[mid][k] <= x) lo = mid; else hi = mid - 1; } return lo; };
-  const interp = (x, k) => { const i = seg(A, x, k); const a = A[i], b = A[i + 1]; const span = b[k] - a[k]; const f = span > 0 ? (x - a[k]) / span : 0; return a[1 - k] + f * (b[1 - k] - a[1 - k]); };
+  const interp = (x, k) => { if (x <= A[0][k]) return A[0][1 - k]; if (x >= A[A.length - 1][k]) return A[A.length - 1][1 - k]; const i = seg(A, x, k); const a = A[i], b = A[i + 1]; const span = b[k] - a[k]; const f = span > 0 ? (x - a[k]) / span : 0; return a[1 - k] + f * (b[1 - k] - a[1 - k]); };
   return { timeToChar: t => interp(t, 1), charToTime: c => interp(c, 0) };
 }

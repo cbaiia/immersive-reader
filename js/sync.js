@@ -2,7 +2,7 @@
 // the audio in 90-second blocks, sends them to the speech worker, and stores a start/end time for
 // every word of the book. Blocks around the listening position are done first, then the rest of
 // the book in order. Progress is saved after every block, so it resumes where it stopped.
-import { store, makeMapper } from './lib.js';
+import { store, makeMapper, headHold } from './lib.js';
 import { bookWords, anchorsFromTimes } from './align.js';
 import { mp4Index, decodeRange } from './decode.js';
 
@@ -25,24 +25,29 @@ function setStatus(id, st) { status.set(id, st); try { localStorage.setItem('ir-
 // sync runs we keep a marker in localStorage and clear it whenever the page is hidden or unloaded
 // normally. A marker still set at the next start means the page was killed mid-sync: we then step
 // down to a lighter mode, and after the last mode we pause instead of crashing again and again.
-const LIVE = 'ir-sync-live', MODE = 'ir-sync-mode';
+const LIVE = 'ir-sync-live', MODE = 'ir-sync-mode2', CRASHES = 'ir-sync-crashes';
 const MODES = [
-  { prefer: 'auto', winSec: 12, label: 'graphics chip' },   // GPU, short listening windows
-  { prefer: 'wasm', winSec: 10, label: 'low-memory mode' }   // CPU only: slower, smallest memory
+  { engine: 'v4', prefer: 'auto', winSec: 12, label: 'the standard speech engine' },     // GPU when available
+  { engine: 'v2', prefer: 'wasm', winSec: 10, label: 'compatibility mode' }              // older, smaller CPU runtime
 ];
 export let syncMode = 0; export let lastCrash = null;
+export function crashLog() { try { return JSON.parse(localStorage.getItem(CRASHES) || '[]'); } catch (e) { return []; } }
 try {
+  localStorage.removeItem('ir-sync-mode'); // modes from the previous version don't carry over
   syncMode = Math.min(MODES.length, +(localStorage.getItem(MODE) || 0));
   const l = JSON.parse(localStorage.getItem(LIVE) || 'null');
   localStorage.removeItem(LIVE);
-  if (l && !l.clean) { lastCrash = l; syncMode = Math.min(MODES.length, Math.max(syncMode, (l.mode || 0) + 1)); localStorage.setItem(MODE, String(syncMode)); }
+  if (l && !l.clean) {
+    lastCrash = l; syncMode = Math.min(MODES.length, Math.max(syncMode, (l.mode || 0) + 1)); localStorage.setItem(MODE, String(syncMode));
+    localStorage.setItem(CRASHES, JSON.stringify(crashLog().concat([{ stage: l.stage, mode: l.mode, at: l.at, ua: navigator.userAgent.replace(/^.*?\(([^)]*)\).*$/, '$1') }]).slice(-6)));
+  }
 } catch (e) {}
+const crashStop = () => { const c = crashLog(); const last = c[c.length - 1]; return 'Sync paused. The app closed twice while syncing, probably because this iPhone ran short of memory.' + (last && last.stage ? ' Last step before it closed: ' + last.stage + '.' : '') + ' Close other apps, then tap Try again.'; };
 function markLive(id, stage) { try { localStorage.setItem(LIVE, JSON.stringify({ id, stage, mode: syncMode, at: Date.now() })); } catch (e) {} }
 function markClean() { try { const l = JSON.parse(localStorage.getItem(LIVE) || 'null'); if (l && !l.clean) { l.clean = true; localStorage.setItem(LIVE, JSON.stringify(l)); } } catch (e) {} }
 function clearLive() { try { localStorage.removeItem(LIVE); } catch (e) {} }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') markClean(); else if (job && !job.stopped) markLive(job.id, job.stage); });
 addEventListener('pagehide', markClean);
-const CRASH_STOP = 'Sync paused. The app closed twice while syncing, probably because this iPhone ran short of memory. Close other apps, then tap Try again.';
 
 let worker = null; let nextMsg = 1; const pending = new Map();
 function getWorker() {
@@ -50,6 +55,7 @@ function getWorker() {
   worker = new Worker(new URL('./sync-worker.js', import.meta.url), { type: 'module' });
   worker.onmessage = e => {
     const m = e.data;
+    if (m.type === 'stage') { if (job && !job.stopped) job.stageNow = m.text; return; }
     if (m.type === 'status') { if (job) setStatus(job.id, { ...syncStatus(job.id), state: m.frac >= 1 ? 'running' : 'model', text: m.text, modelFrac: m.frac }); if (m.device) device = m.device; return; }
     const p = pending.get(m.id); if (m.id === -1 && job) { job.fail(m.message); return; }
     if (!p) return; pending.delete(m.id);
@@ -66,7 +72,7 @@ export async function loadSync(meta, text) {
   return data && data.nWords ? data : null;
 }
 export function mergedAnchors(meta, text, data) {
-  const fallback = meta.anchors || [[0, 0], [1, 1]];
+  const fallback = meta.anchors && meta.anchors.length >= 2 ? headHold(meta.anchors) : [[0, 0], [1, 1]];
   if (!data) return fallback;
   const words = text._words || (text._words = bookWords(text.sents));
   const wa = anchorsFromTimes(words, data.starts, data.ends);
@@ -115,8 +121,8 @@ class Job {
     const w = getWorker();
     w.postMessage({ type: 'book', words: words.map(x => x.w) });
     this.stageNow = 'loading the speech model';
-    w.postMessage({ type: 'load', prefer: MODES[syncMode].prefer, winSec: MODES[syncMode].winSec });
-    this.report('model', lastCrash ? 'The app closed while syncing last time, so it’s now using ' + MODES[syncMode].label + '. Preparing the speech model…' : 'Preparing the speech model…');
+    w.postMessage({ type: 'load', ...MODES[syncMode] });
+    this.report('model', lastCrash ? 'The app closed last time while ' + (lastCrash.stage || 'syncing') + ', so it’s now using ' + MODES[syncMode].label + '. Preparing the speech model…' : 'Preparing the speech model…');
     lockScreen(true);
     while (!this.stopped) {
       const k = this.pick();
@@ -199,7 +205,7 @@ export async function runNext() {
     const cands = metas.filter(m => m.kind === 'immersive' && !m.demo && (syncStatus(m.id) || {}).state !== 'done');
     cands.sort((a, b) => (b.id === wantId) - (a.id === wantId) || (b.opened || 0) - (a.opened || 0));
     const m = cands[0]; if (!m) return;
-    if (syncMode >= MODES.length) { const s = syncStatus(m.id) || {}; if (s.text !== CRASH_STOP) setStatus(m.id, { state: 'error', pct: s.pct || 0, text: CRASH_STOP }); return; }
+    if (syncMode >= MODES.length) { const s = syncStatus(m.id) || {}, t = crashStop(); if (s.text !== t) setStatus(m.id, { state: 'error', pct: s.pct || 0, text: t }); return; }
     const text = await store.getBlob(m.id + '/text'); if (!text) return;
     job = new Job(m, text, m.id === wantId ? wantPlayhead : (m.pos && m.pos.t) || 0);
     job.start();

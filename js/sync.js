@@ -1,4 +1,4 @@
-// Word-level sync manager (main thread). For a book with both an ebook and an audiobook it decodes
+﻿// Word-level sync manager (main thread). For a book with both an ebook and an audiobook it decodes
 // the audio in 90-second blocks, sends them to the speech worker, and stores a start/end time for
 // every word of the book. Blocks around the listening position are done first, then the rest of
 // the book in order. Progress is saved after every block, so it resumes where it stopped.
@@ -7,6 +7,7 @@ import { bookWords, anchorsFromTimes } from './align.js';
 import { mp4Index, decodeRange } from './decode.js';
 
 export const BLOCK = 90, OVERLAP = 8, STEP = BLOCK - OVERLAP;
+const RECYCLE = 6; // restart the speech engine after this many parts
 const listeners = new Set();
 export const onSyncChange = fn => { listeners.add(fn); return () => listeners.delete(fn); };
 const emit = (id, st) => listeners.forEach(fn => { try { fn(id, st); } catch (e) { console.error(e); } });
@@ -41,12 +42,15 @@ try {
   const l = JSON.parse(localStorage.getItem(LIVE) || 'null');
   localStorage.removeItem(LIVE);
   if (l && !l.clean) {
-    lastCrash = l; syncMode = Math.min(MODES.length, Math.max(syncMode, (l.mode || 0) + 1)); localStorage.setItem(MODE, String(syncMode));
-    localStorage.setItem(CRASHES, JSON.stringify(crashLog().concat([{ stage: l.stage, mode: l.mode, at: l.at, ua: navigator.userAgent.replace(/^.*?\(([^)]*)\).*$/, '$1') }]).slice(-6)));
+    // Closed after it had already finished some parts this run: memory built up over time rather than
+    // this mode being too heavy, so carry on as before (the engine is now restarted every few parts).
+    // Closed before finishing any part: step down to a lighter mode, then pause.
+    if (!(l.blocks > 0)) { lastCrash = l; syncMode = Math.min(MODES.length, Math.max(syncMode, (l.mode || 0) + 1)); localStorage.setItem(MODE, String(syncMode)); }
+    localStorage.setItem(CRASHES, JSON.stringify(crashLog().concat([{ stage: l.stage + (l.blocks > 0 ? ' (after ' + l.blocks + ' parts; resumed)' : ''), mode: l.mode, at: l.at, ua: navigator.userAgent.replace(/^.*?\(([^)]*)\).*$/, '$1') }]).slice(-6)));
   }
 } catch (e) {}
 const crashStop = () => { const c = crashLog(); const last = c[c.length - 1]; return 'Sync paused. The app closed twice while syncing, probably because this iPhone ran short of memory.' + (last && last.stage ? ' Last step before it closed: ' + last.stage + '.' : '') + ' Close other apps, then tap Try again.'; };
-function markLive(id, stage) { try { localStorage.setItem(LIVE, JSON.stringify({ id, stage, mode: syncMode, at: Date.now() })); } catch (e) {} }
+function markLive(id, stage) { try { localStorage.setItem(LIVE, JSON.stringify({ id, stage, mode: syncMode, at: Date.now(), blocks: job ? job.runBlocks || 0 : 0 })); } catch (e) {} }
 function markClean() { try { const l = JSON.parse(localStorage.getItem(LIVE) || 'null'); if (l && !l.clean) { l.clean = true; localStorage.setItem(LIVE, JSON.stringify(l)); } } catch (e) {} }
 function clearLive() { try { localStorage.removeItem(LIVE); } catch (e) {} }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') markClean(); else if (job && !job.stopped) markLive(job.id, job.stage); });
@@ -59,7 +63,7 @@ function getWorker() {
   worker.onmessage = e => {
     const m = e.data;
     if (m.type === 'stage') { if (job && !job.stopped) job.workerStage = m.text; return; }
-    if (m.type === 'status') { if (job) setStatus(job.id, { ...syncStatus(job.id), state: m.frac >= 1 ? 'running' : 'model', text: m.text, modelFrac: m.frac }); if (m.device) device = m.device; return; }
+    if (m.type === 'status') { if (m.device) device = m.device; if (job && job.fresh) return; if (job) setStatus(job.id, { ...syncStatus(job.id), state: m.frac >= 1 ? 'running' : 'model', text: m.text, modelFrac: m.frac }); if (m.device) device = m.device; return; }
     const p = pending.get(m.id); if (m.id === -1 && job) { job.fail(m.message); return; }
     if (!p) return; pending.delete(m.id);
     if (m.type === 'result') p.res(m); else p.rej(new Error(m.message));
@@ -124,10 +128,8 @@ class Job {
     this.nBlocks = Math.max(1, Math.ceil((dur - OVERLAP) / STEP));
     this.data = (await loadSync(this.meta, this.text)) || { v: 1, nWords: words.length, starts: new Float32Array(words.length).fill(NaN), ends: new Float32Array(words.length).fill(NaN), done: [] };
     if (this.data.nWords !== words.length) this.data = { v: 1, nWords: words.length, starts: new Float32Array(words.length).fill(NaN), ends: new Float32Array(words.length).fill(NaN), done: [] };
-    const w = getWorker();
-    w.postMessage({ type: 'book', words: words.map(x => x.w) });
     this.stageNow = 'loading the speech model';
-    w.postMessage({ type: 'load', ...MODES[syncMode] });
+    this.startEngine();
     this.report('model', lastCrash ? 'The app closed last time while ' + (lastCrash.stage || 'syncing') + ', so it’s now using ' + MODES[syncMode].label + '. Preparing the speech model…' : 'Preparing the speech model…');
     lockScreen(true);
     let tries = 0;
@@ -150,6 +152,21 @@ class Job {
     if (!this.stopped) { this.report('done', 'Word-by-word sync complete'); lockScreen(false); }
     if (job === this) job = null;
     if (!this.stopped) runNext();
+  }
+  startEngine() {
+    const w = getWorker();
+    w.postMessage({ type: 'book', words: this.words.map(x => x.w) });
+    w.postMessage({ type: 'load', ...MODES[syncMode] });
+  }
+  // The speech engine's memory only ever grows while it runs, and iPhones close the app when it
+  // gets too big: so every few parts, shut the engine down (which frees all of it) and start afresh.
+  recycle() {
+    if (!worker) return;
+    for (const [, p] of pending) p.rej(new Error('restarting'));
+    pending.clear();
+    worker.terminate(); worker = null;
+    this.fresh = true; this.sinceRecycle = 0;
+    this.startEngine();
   }
   get pct() { return this.data ? this.data.done.length / this.nBlocks : 0; }
   report(state, text) {
@@ -185,6 +202,8 @@ class Job {
     if (res.matched >= 6) for (const [i, s, e] of res.words) { this.data.starts[i] = s; this.data.ends[i] = e; }
     if (!this.data.done.includes(k)) this.data.done.push(k);
     await store.putBlob(this.id + '/sync', this.data);
+    this.runBlocks = (this.runBlocks || 0) + 1;
+    if ((this.sinceRecycle = (this.sinceRecycle || 0) + 1) >= RECYCLE) this.recycle();
     this.blockSec.push((performance.now() - started) / 1000);
     this.report('running', 'Syncing word by word');
     emit(this.id, { ...syncStatus(this.id), updated: true });

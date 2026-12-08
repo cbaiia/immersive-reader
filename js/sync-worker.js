@@ -1,0 +1,75 @@
+// Background worker: runs the wav2vec2 speech model on decoded audio blocks and aligns the
+// recognised speech to the book's words. Messages:
+//   in  { type:'book', words:[w...] }                      book words (normalised) for alignment
+//   in  { type:'block', id, pcm, t0, lo, hi }              16 kHz PCM, start time, book-word window
+//   out { type:'status', text, frac }                      model download / setup progress
+//   out { type:'result', id, words:[[i,s,e],...], matched } word times for this block
+//   out { type:'error', id, message }
+import { emissions, greedyWords, forceAlign, FRAME } from './asr.js';
+import { alignBlock } from './align.js';
+
+const TF = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
+const MODEL = 'Xenova/wav2vec2-base-960h';
+let model = null, Tensor = null, vocab = null, id2tok = [], book = null, loading = null;
+
+async function load() {
+  if (model) return;
+  if (loading) return loading;
+  loading = (async () => {
+    const tf = await import(TF);
+    Tensor = tf.Tensor;
+    tf.env.allowLocalModels = false;
+    const files = new Map();
+    const progress_callback = p => {
+      if (p.status === 'progress' && p.total) { files.set(p.file, [p.loaded, p.total]); let a = 0, b = 0; for (const [x, y] of files.values()) { a += x; b += y; } postMessage({ type: 'status', text: a / b > 0.999 ? 'Preparing the speech model…' : `Downloading the speech model (one time, ${Math.round(b / 1e6)} MB)`, frac: a / b }); }
+    };
+    vocab = await (await fetch(`https://huggingface.co/${MODEL}/resolve/main/vocab.json`)).json();
+    for (const [k, v] of Object.entries(vocab)) id2tok[v] = k;
+    // GPU when available (iOS 26+), otherwise CPU. 4-bit weights: smallest download and, in testing, the most accurate.
+    const tries = [];
+    if (self.navigator && navigator.gpu) tries.push({ device: 'webgpu', dtype: 'q4f16' }, { device: 'webgpu', dtype: 'fp16' });
+    tries.push({ device: 'wasm', dtype: 'q4' });
+    let lastErr;
+    for (const opt of tries) {
+      try {
+        model = await tf.AutoModelForCTC.from_pretrained(MODEL, { ...opt, progress_callback });
+        // smoke test: one second of silence
+        await run(new Float32Array(16000));
+        postMessage({ type: 'status', text: 'Speech model ready (' + opt.device + ')', frac: 1, device: opt.device });
+        return;
+      } catch (e) { lastErr = e; model = null; }
+    }
+    throw lastErr || new Error('Could not load the speech model');
+  })();
+  try { await loading; } finally { loading = null; }
+}
+async function run(inp) {
+  const { logits } = await model({ input_values: new Tensor('float32', inp, [1, inp.length]) });
+  const data = logits.data instanceof Float32Array ? logits.data : Float32Array.from(logits.data);
+  return { data, T: logits.dims[1], V: logits.dims[2] };
+}
+
+let queue = Promise.resolve();
+onmessage = e => {
+  const m = e.data;
+  if (m.type === 'book') { book = m.words.map(w => ({ w })); return; }
+  if (m.type === 'load') { queue = queue.then(() => load().catch(err => postMessage({ type: 'error', id: -1, message: String(err && err.message || err) }))); return; }
+  if (m.type === 'block') {
+    queue = queue.then(async () => {
+      try {
+        await load();
+        const { logp, T, V } = await emissions(m.pcm, run);
+        const rec = greedyWords(logp, T, V, id2tok);
+        let r = alignBlock(book, m.lo, m.hi, rec, logp, V, T, vocab, forceAlign, m.t0, FRAME, m.opts);
+        // the estimate of where we are in the book was off: look through the whole book instead
+        if (r.matched < 12 && rec.length >= 40 && (m.lo > 0 || m.hi < book.length)) {
+          const r2 = alignBlock(book, 0, book.length, rec, logp, V, T, vocab, forceAlign, m.t0, FRAME, m.opts);
+          if (r2.matched > r.matched) r = r2;
+        }
+        postMessage({ type: 'result', id: m.id, words: r.words, matched: r.matched, recognized: rec.length });
+      } catch (err) {
+        postMessage({ type: 'error', id: m.id, message: String(err && err.message || err) });
+      }
+    });
+  }
+};

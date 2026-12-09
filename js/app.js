@@ -1,6 +1,6 @@
 ﻿import { store, parseEpub, parseAudio, autoAnchors, makeMapper, headHold } from './lib.js';
-import { configureSync, focusSync, setPlayhead, resetSync, retrySync, runNext, onSyncChange, syncStatus, loadSync, liveSyncData, mergedAnchors, coveredAt, crashLog, device as syncDevice } from './sync.js';
-const BUILD = '2026-12-08e';
+import { configureSync, focusSync, setPlayhead, resetSync, retrySync, runNext, onSyncChange, syncStatus, loadSync, liveSyncData, mergedAnchors, coveredAt, crashLog, partProgress, onPartProgress, device as syncDevice } from './sync.js';
+const BUILD = '2026-12-08f';
 import { demoBook, DEMO_ID, DEMO_COVER, DEMO_SEC_PER_CHAR } from './demo.js';
 
 /* =========================================================
@@ -462,7 +462,7 @@ function syncText(st) {
   if (st.state === 'done') return 'Every word is synced to the narration.';
   if (st.state === 'error') return st.text;
   if (st.state === 'model') return st.text || 'Preparing the speech model…';
-  const pct = Math.round((st.pct || 0) * 100);
+  const pct = pctText(st.pct).slice(0, -1);
   const eta = st.eta ? ' · about ' + fmtLong(st.eta) + ' left' : '';
   return (st.state === 'paused' ? 'Paused at ' : 'Syncing · ') + pct + '%' + (st.state === 'paused' ? ' — continues when the app is open' : eta);
 }
@@ -473,8 +473,21 @@ function updateSyncChip() {
   const done = !!(st && st.state === 'done'); const here = done || coveredAt(R.syncData, curTime());
   el.hidden = false;
   el.classList.toggle('warn', !here);
-  el.textContent = done ? 'Synced word by word' : here ? 'Synced here · whole book ' + Math.round(((st && st.pct) || 0) * 100) + '%' : (st && st.state === 'error' ? 'Sync stopped — tap for details' : 'Syncing this part… timing is estimated until it’s done');
+  const p = !here && !(st && st.state === 'error') ? partProgress(R.meta.id, curTime()) : null;
+  el.classList.toggle('part', !!(p && p.frac != null));
+  if (p && p.frac != null) el.style.setProperty('--p', Math.round(p.frac * 100) + '%');
+  el.textContent = done ? 'Synced word by word'
+    : here ? 'Synced here · whole book ' + pctText(st && st.pct)
+    : st && st.state === 'error' ? 'Sync stopped — tap for details'
+    : !p ? 'Not synced here yet — timing is estimated'
+    : p.ready === false ? 'Starting the speech engine… timing is estimated for now'
+    : p.frac != null ? 'Syncing this part · ' + Math.round(p.frac * 100) + '%'
+    : p.queue === 0 ? 'Syncing this part next' + (p.eta ? ' · ready in about ' + fmtMin(p.eta) : '')
+    : 'Syncing this part soon' + (p.eta ? ' · ready in about ' + fmtMin(p.eta) : '');
 }
+const fmtMin = s => s < 90 ? '1 min' : Math.round(s / 60) + ' min';
+const pctText = f => { const v = (f || 0) * 100; return (v > 0 && v < 10 ? v.toFixed(1) : Math.round(v)) + '%'; };
+onPartProgress(() => updateSyncChip());
 function leaveReader() {
   if (!R) return;
   if (R.engine && R.engine.playing) R.engine.pause();

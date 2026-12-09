@@ -76,7 +76,7 @@ onmessage = e => {
       try {
         await load();
         stage('listening at ' + Math.round(m.t0) + ' s (' + engine + ', ' + winSec + ' s windows)');
-        const { logp, T, V } = await emissions(m.pcm, run, undefined, winSec);
+        const { logp, T, V } = await emissions(m.pcm, run, f => postMessage({ type: 'part', id: m.id, frac: f }), winSec);
         stage('matching words at ' + Math.round(m.t0) + ' s');
         const rec = greedyWords(logp, T, V, id2tok);
         let r = alignBlock(book, m.lo, m.hi, rec, logp, V, T, vocab, forceAlign, m.t0, FRAME, m.opts);

@@ -62,8 +62,9 @@ function getWorker() {
   worker = new Worker(new URL('./sync-worker.js', import.meta.url), { type: 'module' });
   worker.onmessage = e => {
     const m = e.data;
+    if (m.type === 'part') { if (job && job.cur && job.cur.msg === m.id) { job.cur.frac = 0.05 + 0.9 * m.frac; partEmit(); } return; }
     if (m.type === 'stage') { if (job && !job.stopped) job.workerStage = m.text; return; }
-    if (m.type === 'status') { if (m.device) device = m.device; if (job && job.fresh) return; if (job) setStatus(job.id, { ...syncStatus(job.id), state: m.frac >= 1 ? 'running' : 'model', text: m.text, modelFrac: m.frac }); if (m.device) device = m.device; return; }
+    if (m.type === 'status') { if (m.device) device = m.device; if (job && m.frac >= 1 && !job.ready) { job.ready = true; partEmit(); } if (job && job.fresh) return; if (job) setStatus(job.id, { ...syncStatus(job.id), state: m.frac >= 1 ? 'running' : 'model', text: m.text, modelFrac: m.frac }); if (m.device) device = m.device; return; }
     const p = pending.get(m.id); if (m.id === -1 && job) { job.fail(m.message); return; }
     if (!p) return; pending.delete(m.id);
     if (m.type === 'result') p.res(m); else p.rej(new Error(m.message));
@@ -72,6 +73,23 @@ function getWorker() {
   return worker;
 }
 export let device = null;
+
+// Progress on the part of the audiobook being synced right now, for "Syncing this part · 40%"
+const partListeners = new Set();
+export function onPartProgress(fn) { partListeners.add(fn); }
+function partEmit() { partListeners.forEach(fn => { try { fn(); } catch (e) { console.error(e); } }); }
+// For the open book at time t: null when sync isn't running for it; otherwise
+// { frac } when the part being synced now covers t, { ready: false } while the speech engine starts,
+// or { queue: n } = how many parts are ahead of this one.
+export function partProgress(id, t) {
+  if (!job || job.stopped || job.id !== id) return null;
+  const c = job.cur;
+  if (!job.data || !job.ready) return { ready: false };
+  if (c && t >= c.k * STEP && t < c.k * STEP + BLOCK) return { frac: c.frac };
+  const avg = job.blockSec.length ? job.blockSec.slice(-6).reduce((a, b) => a + b, 0) / Math.min(6, job.blockSec.length) : null;
+  const n = job.ahead(t);
+  return { queue: n, eta: avg ? (n + 1 - (c ? c.frac : 0)) * avg : null };
+}
 
 // Load stored word times and turn them into [char, time] anchors merged with the chapter estimate
 export async function loadSync(meta, text) {
@@ -174,11 +192,25 @@ class Job {
     const avg = this.blockSec.length ? this.blockSec.slice(-6).reduce((a, b) => a + b, 0) / Math.min(6, this.blockSec.length) : null;
     setStatus(this.id, { state, pct: this.pct, text, eta: avg ? left * avg : null, speed: avg ? BLOCK / avg : null });
   }
+  // the part you're at first, then the next ~16 minutes, then the part just before, then the
+  // rest of the book from the start
+  *order(t) {
+    const ph = Math.min(this.nBlocks - 1, Math.max(0, Math.floor(t / STEP)));
+    const near = [];
+    for (let k = ph; k < Math.min(this.nBlocks, ph + 12); k++) near.push(k);
+    if (ph > 0) near.push(ph - 1);
+    yield* near;
+    for (let k = 0; k < this.nBlocks; k++) if (!near.includes(k)) yield k;
+  }
+  // parts still to do before the one covering time t (0 = it's next)
+  ahead(t) {
+    const done = new Set(this.data.done), target = Math.min(this.nBlocks - 1, Math.max(0, Math.floor(t / STEP)));
+    let n = 0; for (const k of this.order(this.playhead)) { if (k === target) return n; if (!done.has(k) && !(this.cur && this.cur.k === k)) n++; }
+    return n;
+  }
   pick() {
     const done = new Set(this.data.done);
-    const ph = Math.max(0, Math.floor(this.playhead / STEP));
-    for (let k = Math.max(0, ph - 1); k < Math.min(this.nBlocks, ph + 12); k++) if (!done.has(k)) return k; // around and ahead of you first
-    for (let k = 0; k < this.nBlocks; k++) if (!done.has(k)) return k;
+    for (const k of this.order(this.playhead)) if (!done.has(k)) return k;
     return -1;
   }
   async runBlock(k) {
@@ -192,10 +224,12 @@ class Job {
     const pad = near ? 1200 : Math.max(4000, Math.round(this.words.length * 0.06));
     const lo = Math.max(0, w0 - pad), hi = Math.min(this.words.length, w1 + pad);
     this.stageNow = 'decoding audio at ' + Math.round(t0) + ' s';
+    const id = nextMsg++;
+    this.cur = { k, frac: 0, msg: id }; partEmit();
     const { pcm, t0: realT0 } = await decodeRange(this.file, this.ix, t0, t1);
     if (this.stopped) return;
     this.stageNow = 'listening at ' + Math.round(t0) + ' s';
-    const id = nextMsg++;
+    this.cur.frac = 0.05; partEmit();
     const res = await new Promise((resolve, reject) => { pending.set(id, { res: resolve, rej: reject }); getWorker().postMessage({ type: 'block', id, pcm, t0: realT0, lo, hi, opts: { keepHead: k === 0, keepTail: k === this.nBlocks - 1 } }, [pcm.buffer]); });
     if (this.stopped) return;
     // accept only blocks where enough speech matched the book (credits, music, etc. are skipped)
@@ -205,6 +239,7 @@ class Job {
     this.runBlocks = (this.runBlocks || 0) + 1;
     if ((this.sinceRecycle = (this.sinceRecycle || 0) + 1) >= RECYCLE) this.recycle();
     this.blockSec.push((performance.now() - started) / 1000);
+    this.cur = null;
     this.report('running', 'Syncing word by word');
     emit(this.id, { ...syncStatus(this.id), updated: true });
   }

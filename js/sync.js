@@ -1,4 +1,4 @@
-﻿// Word-level sync manager (main thread). For a book with both an ebook and an audiobook it decodes
+// Word-level sync manager (main thread). For a book with both an ebook and an audiobook it decodes
 // the audio in 90-second blocks, sends them to the speech worker, and stores a start/end time for
 // every word of the book. Blocks around the listening position are done first, then the rest of
 // the book in order. Progress is saved after every block, so it resumes where it stopped.
@@ -26,7 +26,7 @@ function setStatus(id, st) { status.set(id, st); try { localStorage.setItem('ir-
 // sync runs we keep a marker in localStorage and clear it whenever the page is hidden or unloaded
 // normally. A marker still set at the next start means the page was killed mid-sync: we then step
 // down to a lighter mode, and after the last mode we pause instead of crashing again and again.
-const LIVE = 'ir-sync-live', MODE = 'ir-sync-mode3', CRASHES = 'ir-sync-crashes';
+const LIVE = 'ir-sync-live', MODE = 'ir-sync-mode3', CRASHES = 'ir-sync-crashes', STRIKES = 'ir-sync-strikes';
 const MODES = [
   // Listening windows are short because the model's working memory grows with them: measured on
   // the CPU runtime, 6 s or less adds nothing beyond the loaded model (~214 MB); 10 s adds ~100 MB,
@@ -44,8 +44,13 @@ try {
   if (l && !l.clean) {
     // Closed after it had already finished some parts this run: memory built up over time rather than
     // this mode being too heavy, so carry on as before (the engine is now restarted every few parts).
-    // Closed before finishing any part: step down to a lighter mode, then pause.
-    if (!(l.blocks > 0)) { lastCrash = l; syncMode = Math.min(MODES.length, Math.max(syncMode, (l.mode || 0) + 1)); localStorage.setItem(MODE, String(syncMode)); }
+    // Closed before finishing any part: step down to a lighter mode. In the lightest mode, pause only
+    // after two of those in a row.
+    if (!(l.blocks > 0)) {
+      lastCrash = l; const last = MODES.length - 1, strikes = (l.mode || 0) >= last ? +(localStorage.getItem(STRIKES) || 0) + 1 : 0;
+      localStorage.setItem(STRIKES, String(strikes));
+      syncMode = strikes >= 2 ? MODES.length : Math.max(syncMode, Math.min(last, (l.mode || 0) + 1)); localStorage.setItem(MODE, String(syncMode));
+    }
     localStorage.setItem(CRASHES, JSON.stringify(crashLog().concat([{ stage: l.stage + (l.blocks > 0 ? ' (after ' + l.blocks + ' parts; resumed)' : ''), mode: l.mode, at: l.at, ua: navigator.userAgent.replace(/^.*?\(([^)]*)\).*$/, '$1') }]).slice(-6)));
   }
 } catch (e) {}
@@ -124,7 +129,15 @@ async function lockScreen(on) {
     if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
   } catch (e) { wakeLock = null; }
 }
-document.addEventListener('visibilitychange', () => { if (job && !job.stopped && document.visibilityState === 'visible') lockScreen(true); });
+// Sync only works while the app is on screen. With the phone locked, audio keeps the page alive, and
+// iOS stops pages that work the processor hard in the background: that would cut the audiobook off.
+// The short delay avoids restarting the engine for a quick glance at another app.
+let hideT = null;
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(hideT);
+  if (document.visibilityState === 'hidden') hideT = setTimeout(() => { if (job && !job.stopped) job.park(); }, 5000);
+  else if (job && !job.stopped) { job.unpark(); lockScreen(true); }
+});
 
 class Job {
   constructor(meta, text, playhead) { this.id = meta.id; this.meta = meta; this.text = text; this.playhead = playhead || 0; this.stopped = false; this.blockSec = []; }
@@ -152,11 +165,15 @@ class Job {
     lockScreen(true);
     let tries = 0;
     while (!this.stopped) {
+      if (this.parked) { await new Promise(r => { this.wake = r; }); continue; }
       const k = this.pick();
       if (k < 0) break;
       try { await this.runBlock(k); tries = 0; }
       catch (e) {
-        console.error(e); if (this.stopped) return;
+        if (this.stopped) return;
+        this.cur = null;
+        if (this.parked || e.message === 'parked') continue;
+        console.error(e);
         // storage or file reads can fail after iOS suspends the app: reopen the audiobook and carry on
         if (++tries <= 3 && !/memory|allocation/i.test(e.message || '')) {
           await new Promise(r => setTimeout(r, 1000 * tries));
@@ -171,7 +188,20 @@ class Job {
     if (job === this) job = null;
     if (!this.stopped) runNext();
   }
+  park() {
+    if (this.parked) return;
+    this.parked = true; this.ready = false; this.fresh = true; this.sinceRecycle = 0;
+    if (worker) { worker.terminate(); worker = null; }
+    const ps = [...pending.values()]; pending.clear(); ps.forEach(p => p.rej(new Error('parked')));
+  }
+  unpark() {
+    if (!this.parked) return;
+    this.parked = false; this.startEngine();
+    if (this.wake) { this.wake(); this.wake = null; }
+    partEmit();
+  }
   startEngine() {
+    if (this.parked || !this.words) return;
     const w = getWorker();
     w.postMessage({ type: 'book', words: this.words.map(x => x.w) });
     w.postMessage({ type: 'load', ...MODES[syncMode] });
@@ -228,6 +258,7 @@ class Job {
     this.cur = { k, frac: 0, msg: id }; partEmit();
     const { pcm, t0: realT0 } = await decodeRange(this.file, this.ix, t0, t1);
     if (this.stopped) return;
+    if (this.parked || !this.cur) throw new Error('parked');
     this.stageNow = 'listening at ' + Math.round(t0) + ' s';
     this.cur.frac = 0.05; partEmit();
     const res = await new Promise((resolve, reject) => { pending.set(id, { res: resolve, rej: reject }); getWorker().postMessage({ type: 'block', id, pcm, t0: realT0, lo, hi, opts: { keepHead: k === 0, keepTail: k === this.nBlocks - 1 } }, [pcm.buffer]); });
@@ -236,7 +267,7 @@ class Job {
     if (res.matched >= 6) for (const [i, s, e] of res.words) { this.data.starts[i] = s; this.data.ends[i] = e; }
     if (!this.data.done.includes(k)) this.data.done.push(k);
     await store.putBlob(this.id + '/sync', this.data);
-    this.runBlocks = (this.runBlocks || 0) + 1;
+    this.runBlocks = (this.runBlocks || 0) + 1; try { localStorage.removeItem(STRIKES); } catch (e) {}
     if ((this.sinceRecycle = (this.sinceRecycle || 0) + 1) >= RECYCLE) this.recycle();
     this.blockSec.push((performance.now() - started) / 1000);
     this.cur = null;
@@ -262,7 +293,7 @@ export function stopSync(id) { if (job && job.id === id) { job.stopped = true; j
 // "Try again" after sync was paused: one more go in the lightest mode, keeping all progress
 export function retrySync(id) {
   if (syncMode >= MODES.length) { syncMode = MODES.length - 1; try { localStorage.setItem(MODE, String(syncMode)); } catch (e) {} }
-  lastCrash = null; status.delete(id); try { localStorage.removeItem('ir-sync-' + id); } catch (e) {}
+  lastCrash = null; status.delete(id); try { localStorage.removeItem(STRIKES); } catch (e) {} try { localStorage.removeItem('ir-sync-' + id); } catch (e) {}
   wantId = id; runNext();
 }
 let starting = false;

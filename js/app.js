@@ -1,6 +1,6 @@
-﻿import { store, parseEpub, parseAudio, autoAnchors, makeMapper, headHold } from './lib.js';
+import { store, parseEpub, parseAudio, autoAnchors, makeMapper, headHold } from './lib.js';
 import { configureSync, focusSync, setPlayhead, resetSync, retrySync, runNext, onSyncChange, syncStatus, loadSync, liveSyncData, mergedAnchors, coveredAt, crashLog, partProgress, onPartProgress, device as syncDevice } from './sync.js';
-const BUILD = '2026-12-08f';
+const BUILD = '2026-12-16a';
 import { demoBook, DEMO_ID, DEMO_COVER, DEMO_SEC_PER_CHAR } from './demo.js';
 
 /* =========================================================
@@ -95,8 +95,16 @@ function textInfoOf(text) {
 }
 const userBooks = () => books.filter(b => !b.demo);
 const currentMeta = () => { const u = userBooks(); if (!u.length) return demoMeta; return u.find(b => b.id === S.lastBook) || u[0]; };
+// Your place is also kept in localStorage: that write finishes at once, so it survives the app being
+// closed by iOS in the middle of a database save. Whichever copy is newer wins.
+const placeKey = id => 'ir-place-' + id;
+function withPlace(b) {
+  if (!b) return b;
+  try { const p = JSON.parse(localStorage.getItem(placeKey(b.id)) || 'null'); if (p && p.pos && p.at > (b.posAt || 0)) { const { at, ...rest } = p; Object.assign(b, rest, { posAt: at }); } } catch (e) {}
+  return b;
+}
 async function refreshBooks() {
-  books = (await store.allBooks()).sort((a, b) => (b.opened || 0) - (a.opened || 0));
+  books = (await store.allBooks()).map(withPlace).sort((a, b) => (b.opened || 0) - (a.opened || 0));
   for (const b of books) if (b.hasCover && !coverURL.has(b.id)) { const blob = await store.getBlob(b.id + '/cover'); if (blob) coverURL.set(b.id, URL.createObjectURL(blob)); }
 }
 function coverStyle(b) {
@@ -341,32 +349,52 @@ async function runImport() {
 // One shared element is "unlocked" on the first touch, so the one-tap Continue button can start
 // audio even though the book loads asynchronously.
 const sharedAudio = new Audio();
+// tell iOS this is long-form playback (like a podcast app), so it keeps going when locked
+try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
 const SILENT = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
 let unlocked = false;
 function unlockAudio() {
   if (unlocked) return; unlocked = true;
   try { if (!sharedAudio.src) { sharedAudio.src = SILENT; const p = sharedAudio.play(); if (p && p.catch) p.catch(() => {}); } } catch (e) {}
-  try { if ('speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } } catch (e) {}
+  // the device voice is only for the sample book; waking it otherwise would take over the audio session
+  try { if (!userBooks().length && 'speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } } catch (e) {}
 }
 document.addEventListener('touchend', unlockAudio, { capture: true, passive: true });
 document.addEventListener('click', unlockAudio, { capture: true });
 
 class AudioEngine {
-  constructor(blob, ev) {
-    this.a = sharedAudio; this.url = URL.createObjectURL(blob); this.pending = null; this.ac = new AbortController();
+  constructor(blob, ev, reopen) {
+    this.reopen = reopen; this.last = 0; this.r = 1; this.fails = []; this.a = sharedAudio; this.url = URL.createObjectURL(blob); this.pending = null; this.ac = new AbortController();
     const o = { signal: this.ac.signal };
     this.a.preload = 'auto'; this.a.preservesPitch = true;
-    this.a.addEventListener('loadedmetadata', () => { if (this.pending != null) { this.a.currentTime = this.pending; this.pending = null; } }, o);
+    this.a.addEventListener('loadedmetadata', () => { if (this.pending != null) { this.last = this.a.currentTime = this.pending; this.pending = null; } }, o);
+    this.a.addEventListener('timeupdate', () => { if (this.live) this.last = this.a.currentTime; ev.beat(); }, o);
     this.a.addEventListener('ended', ev.ended, o); this.a.addEventListener('play', ev.change, o); this.a.addEventListener('pause', ev.change, o);
-    this.a.addEventListener('error', () => { if (this.a.src === this.url) toast('This audio file couldn’t be played.'); }, o);
+    this.a.addEventListener('error', () => { if (this.a.src === this.url) this.recover(); }, o);
     this.a.src = this.url; this.a.load();
   }
-  get time() { return this.pending != null ? this.pending : this.a.currentTime; }
+  // the player can be reset by iOS and then reports 0: only trust it while the book is really loaded
+  get live() { return this.pending == null && this.a.readyState >= 1 && !this.a.error; }
+  get time() { return this.pending != null ? this.pending : this.live ? this.a.currentTime : this.last; }
   get playing() { return !this.a.paused; }
-  seek(t) { if (this.a.readyState < 1) this.pending = t; else this.a.currentTime = t; }
-  play() { const p = this.a.play(); if (p && p.catch) p.catch(e => { if (e.name !== 'AbortError') toast('Tap play again to start audio.'); }); }
+  // iOS can drop the file behind the player while the app is in the background: open it again and carry on
+  async recover() {
+    if (this.recovering) return;
+    const now = Date.now(), t = this.time, was = !this.a.paused;
+    this.fails = this.fails.filter(x => now - x < 60000);
+    if (this.fails.push(now) > 2) { this.last = t; this.pending = t; this.a.pause(); toast('The audio stopped. Your place is saved; close and reopen the app.'); return; }
+    this.recovering = true; this.pending = t;
+    try {
+      const blob = await this.reopen(); if (!blob || this.ac.signal.aborted) return;
+      const old = this.url; this.url = URL.createObjectURL(blob); this.a.src = this.url; this.a.load(); this.rate = this.r; URL.revokeObjectURL(old);
+      if (was) this.play();
+    } catch (e) { toast('The audio stopped. Your place is saved; close and reopen the app.'); }
+    finally { this.recovering = false; }
+  }
+  seek(t) { this.last = t; if (!this.live) this.pending = t; else this.a.currentTime = t; }
+  play() { if (this.a.error) { this.recover().then(() => { if (!this.a.error && this.a.paused) this.a.play().catch(() => {}); }); return; } const p = this.a.play(); if (p && p.catch) p.catch(e => { if (e.name !== 'AbortError') toast('Tap play again to start audio.'); }); }
   pause() { this.a.pause(); }
-  set rate(r) { this.a.playbackRate = r; this.a.defaultPlaybackRate = r; }
+  set rate(r) { this.r = r; this.a.playbackRate = r; this.a.defaultPlaybackRate = r; }
   destroy() { this.ac.abort(); this.a.pause(); this.a.removeAttribute('src'); try { this.a.load(); } catch (e) {} URL.revokeObjectURL(this.url); }
 }
 class TTSEngine {
@@ -416,7 +444,7 @@ const chapOfSent = s => { const ch = R.text.chapters; let lo = 0, hi = ch.length
 const sentTime = s => R.map.charToTime(R.offs[s]);
 
 async function openBook(id) {
-  const meta = id === DEMO_ID ? demoMeta : await store.getBook(id);
+  const meta = id === DEMO_ID ? demoMeta : withPlace(await store.getBook(id));
   if (!meta) { toast('That book is no longer on this iPhone.'); return; }
   if (R) leaveReader();
   let text = null;
@@ -429,11 +457,11 @@ async function openBook(id) {
     R.syncData = liveSyncData(id) || await loadSync(meta, text);
     R.map = makeMapper(mergedAnchors(meta, text, R.syncData));
   }
-  const ev = { ended: () => { pausedNow(); updateUI(); toast('End of the book.'); }, change: () => { if (R && !R.engine.playing) pausedNow(); updateUI(); } };
+  const ev = { ended: () => { pausedNow(); updateUI(); toast('End of the book.'); }, change: () => { if (!R || !R.engine) return; if (!R.engine.playing) pausedNow(); nowPlaying(); updateUI(); }, beat: () => { if (document.hidden) beat(); } };
   if (meta.audio && meta.audio.tts) R.engine = new TTSEngine(text.sents, R.offs, ev);
   else if (meta.hasAudio) {
     const blob = await store.getBlob(id + '/audio');
-    if (!blob) toast('The audiobook file is missing; showing text only.'); else R.engine = new AudioEngine(blob, ev);
+    if (!blob) toast('The audiobook file is missing; showing text only.'); else R.engine = new AudioEngine(blob, ev, () => store.getBlob(id + '/audio'));
   }
   if (!R.engine && R.mode !== 'read') R.mode = 'read';
   if (R.engine) { R.engine.rate = S.speed; R.engine.seek((meta.pos && meta.pos.t) || 0); }
@@ -515,11 +543,13 @@ function saveProgress(force) {
   const m = R.meta; const old = m.pos || { t: 0, s: 0 };
   const s = R.text ? Math.max(0, curSent()) : 0;
   m.pos = { t: R.engine ? curTime() : old.t || 0, s };
-  m.mode = R.mode;
+  m.mode = R.mode; m.posAt = now;
   const dur = (m.audio && m.audio.duration) || (R.engine && R.engine.dur) || 0;
   m.progress = R.text && (R.mode === 'read' || !R.engine) ? s / Math.max(1, R.text.sents.length - 1) : dur ? clamp(m.pos.t / dur, 0, 1) : 0;
   if (m.demo) { const { id, pos, mode, progress, bookmarks, highlights, pausedAt } = m; try { localStorage.setItem('ir-demo', JSON.stringify({ pos, mode, progress, bookmarks, highlights, pausedAt })); } catch (e) {} }
-  else { const copy = { ...m }; store.putBook(copy).catch(() => {}); const b = books.find(x => x.id === m.id); if (b) Object.assign(b, copy); }
+  else {
+    try { localStorage.setItem(placeKey(m.id), JSON.stringify({ pos: m.pos, mode: m.mode, progress: m.progress, pausedAt: m.pausedAt || null, at: now })); } catch (e) {}
+    const copy = { ...m }; store.putBook(copy).catch(() => {}); const b = books.find(x => x.id === m.id); if (b) Object.assign(b, copy); }
 }
 
 /* chapters on the playback timeline */
@@ -689,18 +719,19 @@ function updateUI(full) {
   if (R.sheet === 'audio' && full !== 'nosheet') { const st = $('sleep-status'); if (st) st.textContent = sleepStatus(); }
 }
 let lastTick = performance.now(), lastChip = 0;
-function tick() {
-  const now = performance.now(); const dt = (now - lastTick) / 1000; lastTick = now;
+// Runs every frame on screen, and from the audio itself while the phone is locked (frames stop then).
+function beat() {
+  const now = performance.now(); const dt = Math.min(5, (now - lastTick) / 1000); lastTick = now;
   if (R && R.engine && R.engine.playing) {
     if (typeof R.sleep === 'number') { R.sleepLeft -= dt; if (R.sleepLeft <= 0) { R.sleep = null; R.engine.pause(); toast('Sleep timer ended.'); } }
     if (R.sleep === 'eoc') { const { c } = chapterAtTime(curTime()); if (R.eocEnd == null) R.eocEnd = c.b; if (curTime() >= R.eocEnd - 0.15) { R.sleep = null; R.eocEnd = null; R.engine.pause(); toast('Paused at the end of the chapter.'); } }
-    updateUI('nosheet');
+    if (!document.hidden) updateUI('nosheet');
     saveProgress(false);
     updatePositionState();
   }
   if (R && now - lastChip > 1000) { lastChip = now; if (R.engine && !R.meta.demo) setPlayhead(R.meta.id, curTime()); updateSyncChip(); }
-  requestAnimationFrame(tick);
 }
+function tick() { if (!document.hidden) beat(); requestAnimationFrame(tick); }
 
 /* ---------- transport ---------- */
 function rewindAmount(ms) {
@@ -740,11 +771,30 @@ function flashFx(label) {
 }
 
 /* ---------- media session (lock screen / headphones) ---------- */
+const artFor = new Map(); // book id → small JPEG data URL; the system can't always read a page's blob: links
+async function makeArt(id) {
+  if (artFor.has(id) || !coverURL.has(id)) return;
+  try {
+    const img = new Image(); img.src = coverURL.get(id); await img.decode();
+    const c = document.createElement('canvas'); c.width = c.height = 512; const x = c.getContext('2d');
+    const k = Math.min(512 / img.naturalWidth, 512 / img.naturalHeight), w = img.naturalWidth * k, h = img.naturalHeight * k;
+    x.fillStyle = '#1c1b18'; x.fillRect(0, 0, 512, 512); x.drawImage(img, (512 - w) / 2, (512 - h) / 2, w, h);
+    artFor.set(id, c.toDataURL('image/jpeg', 0.85));
+  } catch (e) {}
+}
+// Title, author and cover for the lock screen and CarPlay. Sent again every time playback starts or
+// stops: iOS drops details that were set before the audio was actually playing.
+function nowPlaying() {
+  if (!('mediaSession' in navigator) || !R || !(R.engine instanceof AudioEngine)) return;
+  const ms = navigator.mediaSession, m = R.meta, art = artFor.get(m.id);
+  try { ms.metadata = new MediaMetadata({ title: m.title, artist: [m.author, m.narrator].filter(Boolean).join(' · '), album: m.title, artwork: [art ? { src: art, sizes: '512x512', type: 'image/jpeg' } : { src: new URL('icons/icon-512.png', location.href).href, sizes: '512x512', type: 'image/png' }] }); } catch (e) {}
+  try { ms.playbackState = R.engine.playing ? 'playing' : 'paused'; } catch (e) {}
+  lastPos = 0; updatePositionState();
+}
 function setupMediaSession() {
   if (!('mediaSession' in navigator) || !R || !(R.engine instanceof AudioEngine)) return;
-  const ms = navigator.mediaSession; const m = R.meta;
-  const art = coverURL.get(m.id);
-  try { ms.metadata = new MediaMetadata({ title: m.title, artist: [m.author, m.narrator].filter(Boolean).join(' · '), album: m.title, artwork: art ? [{ src: art, sizes: '512x512' }] : [{ src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png' }] }); } catch (e) {}
+  const ms = navigator.mediaSession;
+  nowPlaying(); makeArt(R.meta.id).then(nowPlaying);
   const h = (a, f) => { try { ms.setActionHandler(a, f); } catch (e) {} };
   h('play', () => play()); h('pause', () => R && R.engine.pause());
   h('seekbackward', () => skip(-1)); h('seekforward', () => skip(1));
@@ -924,7 +974,7 @@ document.addEventListener('click', async e => {
     case 'sync-retry': { retrySync(id); if (R && R.meta.id === id) focusSync(id, curTime()); rerenderSheet(); toast('Trying sync again'); break; }
     case 'resync-go': { closeSheet(); await resetSync(id); if (R && R.meta.id === id) focusSync(id, curTime()); toast('Sync restarted'); break; }
     case 'delete-ask': { const b = books.find(x => x.id === id); openSheet('menu', { ui: true, title: 'Remove book?', html: `<div class="explain" style="margin:0 0 10px">“${esc(b.title)}”, its audio, bookmarks and highlights will be deleted from this iPhone. Your original files aren't touched.</div><div class="action-list"><button class="row-btn danger" data-act="delete" data-id="${id}">Remove from this iPhone</button><button class="row-btn" data-act="close-sheet">Cancel</button></div>` }); break; }
-    case 'delete': closeSheet(); await store.delBook(id); await store.delBlobsWithPrefix(id + '/'); if (coverURL.has(id)) { URL.revokeObjectURL(coverURL.get(id)); coverURL.delete(id); } await refreshBooks(); renderLibrary(); toast('Book removed'); break;
+    case 'delete': closeSheet(); await store.delBook(id); localStorage.removeItem(placeKey(id)); await store.delBlobsWithPrefix(id + '/'); if (coverURL.has(id)) { URL.revokeObjectURL(coverURL.get(id)); coverURL.delete(id); } await refreshBooks(); renderLibrary(); toast('Book removed'); break;
     case 'pick-eb': $('file-ebook').click(); break;
     case 'pick-au': $('file-audio').click(); break;
     case 'start-import': runImport(); break;
@@ -1075,11 +1125,19 @@ window.addEventListener('pagehide', () => saveProgress(true));
    ========================================================= */
 (async function boot() {
   loadDemoMeta();
-  try { await refreshBooks(); } catch (e) { console.error(e); toast('Storage is unavailable in this browser mode.'); }
+  for (let n = 0; ; n++) {
+    try { await refreshBooks(); break; }
+    catch (e) { console.error(e); if (n >= 2) { toast('Your books couldn’t be opened. They’re still saved: close the app and open it again.'); break; } await new Promise(r => setTimeout(r, 500)); }
+  }
   applyTheme();
   show('home');
   requestAnimationFrame(tick);
   configureSync(async () => (await store.allBooks()).filter(b => !b.demo));
   runNext();
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    // a new version has just finished downloading: switch to it, unless a book is open
+    const had = !!navigator.serviceWorker.controller; let done = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !done && !R && screen === 'home') { done = true; location.reload(); } });
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
 })();

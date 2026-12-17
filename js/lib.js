@@ -8,6 +8,8 @@ function db() {
   if (_db) return _db;
   _db = new Promise((res, rej) => {
     const r = indexedDB.open(DB_NAME, 1);
+    // iOS sometimes never answers the first request after a restart: give up so the caller can retry
+    setTimeout(() => { if (_db === p && r.readyState !== 'done') _db = null; rej(new Error('Storage is closed or not answering')); }, 5000);
     r.onupgradeneeded = () => {
       const d = r.result;
       if (!d.objectStoreNames.contains('books')) d.createObjectStore('books', { keyPath: 'id' });

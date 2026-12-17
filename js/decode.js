@@ -132,7 +132,9 @@ async function decodeWebCodecs(file, ix, i0, i1) {
 
 // ---- ADTS + Web Audio fallback ----
 const RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
-let actx = null;
+// Offline contexts only decode. A live AudioContext would join the phone's audio session and compete
+// with the audiobook for the lock screen and CarPlay.
+const decoder = rate => new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, 1, Math.min(48000, Math.max(22050, rate || 44100)));
 async function decodeAdts(file, ix, i0, i1) {
   const { offs, sizes } = frameTable(ix, i0, i1), lo = offs[0], hi = offs[offs.length - 1] + sizes[sizes.length - 1];
   const bytes = new Uint8Array(await file.slice(lo, hi).arrayBuffer());
@@ -145,8 +147,7 @@ async function decodeAdts(file, ix, i0, i1) {
     out[p + 4] = (len >> 3) & 0xff; out[p + 5] = ((len & 7) << 5) | 0x1f; out[p + 6] = 0xfc;
     const o = offs[j] - lo; out.set(bytes.subarray(o, o + sizes[j]), p + 7); p += len;
   }
-  actx = actx || new (window.AudioContext || window.webkitAudioContext)();
-  const buf = await actx.decodeAudioData(out.buffer);
+  const buf = await decoder(ix.rate).decodeAudioData(out.buffer);
   return { parts: [{ ts: ix.time(i0) * 1e6, mono: mixDown(buf) }], rate: buf.sampleRate };
 }
 // byte offset and size of frames i0..i1-1
@@ -175,7 +176,6 @@ export async function decodeRange(file, ix, t0, t1) {
   }
   // MP3 or unknown: proportional byte range (exact for constant bitrate)
   const dur = ix.duration, a = Math.floor(file.size * t0 / dur), b = Math.ceil(file.size * t1 / dur);
-  actx = actx || new (window.AudioContext || window.webkitAudioContext)();
-  const buf = await actx.decodeAudioData(await file.slice(a, b).arrayBuffer());
+  const buf = await decoder(44100).decodeAudioData(await file.slice(a, b).arrayBuffer());
   return { pcm: resampleTo16k(mixDown(buf), buf.sampleRate), t0 };
 }

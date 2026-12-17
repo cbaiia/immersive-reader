@@ -36,12 +36,26 @@ const MODES = [
 ];
 export let syncMode = 0; export let lastCrash = null;
 export function crashLog() { try { return JSON.parse(localStorage.getItem(CRASHES) || '[]'); } catch (e) { return []; } }
+// When a page crashes, iOS reopens it once; if it crashes again within about 30 s, iOS gives up and
+// shows "A problem repeatedly occurred". So the speech engine never starts in the first seconds after
+// launch, and after the app closed unexpectedly (during sync, or soon after opening) it waits 45 s.
+const BOOT = 'ir-boot', HOLD_CRASH = 45000, HOLD_START = 4000;
+let holdUntil = Date.now() + HOLD_START, holdT = null;
+try {
+  if (localStorage.getItem(BOOT)) holdUntil = Date.now() + HOLD_CRASH;
+  localStorage.setItem(BOOT, String(Date.now()));
+  const bootOk = () => { try { localStorage.removeItem(BOOT); } catch (e) {} };
+  setTimeout(bootOk, 40000);
+  addEventListener('pagehide', bootOk);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') bootOk(); });
+} catch (e) {}
 try {
   localStorage.removeItem('ir-sync-mode'); localStorage.removeItem('ir-sync-mode2'); // modes from previous versions don't carry over
   syncMode = Math.min(MODES.length, +(localStorage.getItem(MODE) || 0));
   const l = JSON.parse(localStorage.getItem(LIVE) || 'null');
   localStorage.removeItem(LIVE);
   if (l && !l.clean) {
+    holdUntil = Date.now() + HOLD_CRASH;
     // Closed after it had already finished some parts this run: memory built up over time rather than
     // this mode being too heavy, so carry on as before (the engine is now restarted every few parts).
     // Closed before finishing any part: step down to a lighter mode. In the lightest mode, pause only
@@ -137,7 +151,9 @@ document.addEventListener('visibilitychange', () => {
   clearTimeout(hideT);
   if (document.visibilityState === 'hidden') hideT = setTimeout(() => { if (job && !job.stopped) job.park(); }, 5000);
   else if (job && !job.stopped) { job.unpark(); lockScreen(true); }
+  else if (waitVisible) { waitVisible = false; runNext(); }
 });
+let waitVisible = false;
 
 class Job {
   constructor(meta, text, playhead) { this.id = meta.id; this.meta = meta; this.text = text; this.playhead = playhead || 0; this.stopped = false; this.blockSec = []; }
@@ -293,7 +309,7 @@ export function stopSync(id) { if (job && job.id === id) { job.stopped = true; j
 // "Try again" after sync was paused: one more go in the lightest mode, keeping all progress
 export function retrySync(id) {
   if (syncMode >= MODES.length) { syncMode = MODES.length - 1; try { localStorage.setItem(MODE, String(syncMode)); } catch (e) {} }
-  lastCrash = null; status.delete(id); try { localStorage.removeItem(STRIKES); } catch (e) {} try { localStorage.removeItem('ir-sync-' + id); } catch (e) {}
+  lastCrash = null; holdUntil = 0; status.delete(id); try { localStorage.removeItem(STRIKES); } catch (e) {} try { localStorage.removeItem('ir-sync-' + id); } catch (e) {}
   wantId = id; runNext();
 }
 let starting = false;
@@ -307,6 +323,13 @@ export async function runNext() {
     cands.sort((a, b) => (b.id === wantId) - (a.id === wantId) || (b.opened || 0) - (a.opened || 0));
     const m = cands[0]; if (!m) return;
     if (syncMode >= MODES.length) { const s = syncStatus(m.id) || {}, t = crashStop(); if (s.text !== t) setStatus(m.id, { state: 'error', pct: s.pct || 0, text: t }); return; }
+    const wait = holdUntil - Date.now();
+    if (document.visibilityState === 'hidden') { waitVisible = true; return; }
+    if (wait > 0) {
+      clearTimeout(holdT); holdT = setTimeout(runNext, wait + 50);
+      if (wait > HOLD_START) { const s = syncStatus(m.id) || {}; if (!s.hold) setStatus(m.id, { state: 'paused', pct: s.pct || 0, hold: true }); }
+      return;
+    }
     const text = await store.getBlob(m.id + '/text'); if (!text) return;
     job = new Job(m, text, m.id === wantId ? wantPlayhead : (m.pos && m.pos.t) || 0);
     job.start();

@@ -1,6 +1,6 @@
 import { store, parseEpub, parseAudio, autoAnchors, makeMapper, headHold } from './lib.js';
 import { configureSync, focusSync, setPlayhead, resetSync, retrySync, runNext, onSyncChange, syncStatus, loadSync, liveSyncData, mergedAnchors, coveredAt, crashLog, partProgress, onPartProgress, device as syncDevice } from './sync.js';
-const BUILD = '2026-12-16a';
+const BUILD = '2026-12-17a';
 import { demoBook, DEMO_ID, DEMO_COVER, DEMO_SEC_PER_CHAR } from './demo.js';
 
 /* =========================================================
@@ -491,6 +491,7 @@ function syncText(st) {
   if (st.state === 'error') return st.text;
   if (st.state === 'model') return st.text || 'Preparing the speech model…';
   const pct = pctText(st.pct).slice(0, -1);
+  if (st.hold) return 'Paused at ' + pct + '% — the app closed unexpectedly, so sync restarts in under a minute.';
   const eta = st.eta ? ' · about ' + fmtLong(st.eta) + ' left' : '';
   return (st.state === 'paused' ? 'Paused at ' : 'Syncing · ') + pct + '%' + (st.state === 'paused' ? ' — continues when the app is open' : eta);
 }

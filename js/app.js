@@ -1,6 +1,6 @@
 import { store, parseEpub, parseAudio, autoAnchors, makeMapper, headHold } from './lib.js';
 import { configureSync, focusSync, setPlayhead, resetSync, retrySync, runNext, onSyncChange, syncStatus, loadSync, liveSyncData, mergedAnchors, coveredAt, crashLog, partProgress, onPartProgress, device as syncDevice } from './sync.js';
-const BUILD = '2026-12-17a';
+const BUILD = '2026-12-17b';
 import { demoBook, DEMO_ID, DEMO_COVER, DEMO_SEC_PER_CHAR } from './demo.js';
 
 /* =========================================================
@@ -350,12 +350,27 @@ async function runImport() {
 // audio even though the book loads asynchronously.
 const sharedAudio = new Audio();
 // tell iOS this is long-form playback (like a podcast app), so it keeps going when locked
-try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+// iOS can quietly switch the session back after the audio has been idle, so this is set again before every play.
+const setSession = () => { try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {} };
+setSession();
+// A short record of what happened to the audio (shown in the Playback sheet), so a stop on the
+// lock screen can be traced: who paused it, an error, iOS interrupting the session, or the app restarting.
+const ALOG = 'ir-audio-log';
+function alog(what) {
+  try {
+    const s = navigator.audioSession ? ' · session ' + navigator.audioSession.state : '';
+    const l = JSON.parse(localStorage.getItem(ALOG) || '[]'); l.push([Date.now(), what + (document.hidden ? ' · in background' : '') + s]);
+    localStorage.setItem(ALOG, JSON.stringify(l.slice(-30)));
+  } catch (e) {}
+}
+const audioLog = () => { try { return JSON.parse(localStorage.getItem(ALOG) || '[]'); } catch (e) { return []; } };
+try { if (navigator.audioSession) navigator.audioSession.addEventListener('statechange', () => alog('iOS audio session is now ' + navigator.audioSession.state)); } catch (e) {}
 const SILENT = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
 let unlocked = false;
 function unlockAudio() {
   if (unlocked) return; unlocked = true;
-  try { if (!sharedAudio.src) { sharedAudio.src = SILENT; const p = sharedAudio.play(); if (p && p.catch) p.catch(() => {}); } } catch (e) {}
+  // stop the silent clip before it reaches its end: a clip ending on its own can end the audio session
+  try { if (!sharedAudio.src) { sharedAudio.src = SILENT; const p = sharedAudio.play(); if (p && p.then) p.then(() => { if (sharedAudio.src === SILENT) sharedAudio.pause(); }, () => {}); } } catch (e) {}
   // the device voice is only for the sample book; waking it otherwise would take over the audio session
   try { if (!userBooks().length && 'speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } } catch (e) {}
 }
@@ -370,7 +385,12 @@ class AudioEngine {
     this.a.addEventListener('loadedmetadata', () => { if (this.pending != null) { this.last = this.a.currentTime = this.pending; this.pending = null; } }, o);
     this.a.addEventListener('timeupdate', () => { if (this.live) this.last = this.a.currentTime; ev.beat(); }, o);
     this.a.addEventListener('ended', ev.ended, o); this.a.addEventListener('play', ev.change, o); this.a.addEventListener('pause', ev.change, o);
-    this.a.addEventListener('error', () => { if (this.a.src === this.url) this.recover(); }, o);
+    this.a.addEventListener('error', () => { if (this.a.src === this.url) { alog('audio error ' + (this.a.error ? this.a.error.code : '?') + ' at ' + fmt(this.time)); this.recover(); } }, o);
+    this.a.addEventListener('playing', () => alog('playing at ' + fmt(this.a.currentTime)), o);
+    this.a.addEventListener('pause', () => { alog('paused at ' + fmt(this.a.currentTime) + ' — ' + (this.why || 'not by the app (iOS, lock screen, car or headphones)')); this.why = null; }, o);
+    this.a.addEventListener('ended', () => alog('reached the end of the file'), o);
+    this.a.addEventListener('emptied', () => alog('player was reset'), o);
+    this.a.addEventListener('stalled', () => alog('file reading stalled'), o);
     this.a.src = this.url; this.a.load();
   }
   // the player can be reset by iOS and then reports 0: only trust it while the book is really loaded
@@ -382,7 +402,8 @@ class AudioEngine {
     if (this.recovering) return;
     const now = Date.now(), t = this.time, was = !this.a.paused;
     this.fails = this.fails.filter(x => now - x < 60000);
-    if (this.fails.push(now) > 2) { this.last = t; this.pending = t; this.a.pause(); toast('The audio stopped. Your place is saved; close and reopen the app.'); return; }
+    alog('reopening the audiobook file');
+    if (this.fails.push(now) > 2) { this.last = t; this.pending = t; this.why = 'the file failed 3 times'; this.a.pause(); toast('The audio stopped. Your place is saved; close and reopen the app.'); return; }
     this.recovering = true; this.pending = t;
     try {
       const blob = await this.reopen(); if (!blob || this.ac.signal.aborted) return;
@@ -392,8 +413,8 @@ class AudioEngine {
     finally { this.recovering = false; }
   }
   seek(t) { this.last = t; if (!this.live) this.pending = t; else this.a.currentTime = t; }
-  play() { if (this.a.error) { this.recover().then(() => { if (!this.a.error && this.a.paused) this.a.play().catch(() => {}); }); return; } const p = this.a.play(); if (p && p.catch) p.catch(e => { if (e.name !== 'AbortError') toast('Tap play again to start audio.'); }); }
-  pause() { this.a.pause(); }
+  play() { setSession(); if (this.a.error) { this.recover().then(() => { if (!this.a.error && this.a.paused) this.a.play().catch(() => {}); }); return; } const p = this.a.play(); if (p && p.catch) p.catch(e => { alog('play refused: ' + e.name); if (e.name !== 'AbortError') toast('Tap play again to start audio.'); }); }
+  pause(why) { if (!this.a.paused) this.why = why || 'paused by the app'; this.a.pause(); }
   set rate(r) { this.r = r; this.a.playbackRate = r; this.a.defaultPlaybackRate = r; }
   destroy() { this.ac.abort(); this.a.pause(); this.a.removeAttribute('src'); try { this.a.load(); } catch (e) {} URL.revokeObjectURL(this.url); }
 }
@@ -519,7 +540,7 @@ const pctText = f => { const v = (f || 0) * 100; return (v > 0 && v < 10 ? v.toF
 onPartProgress(() => updateSyncChip());
 function leaveReader() {
   if (!R) return;
-  if (R.engine && R.engine.playing) R.engine.pause();
+  if (R.engine && R.engine.playing) R.engine.pause('left the book');
   saveProgress(true);
   if (R.engine) R.engine.destroy();
   R.imgURLs.forEach(u => URL.revokeObjectURL(u));
@@ -589,7 +610,7 @@ function setMode(m) {
   if (!R || m === R.mode) return;
   const prevRead = R.mode === 'read';
   if (prevRead) R.readSent = firstVisibleSent();
-  if (m === 'read') { R.readSent = R.engine ? curSent() : R.readSent; if (R.engine && R.engine.playing) R.engine.pause(); }
+  if (m === 'read') { R.readSent = R.engine ? curSent() : R.readSent; if (R.engine && R.engine.playing) R.engine.pause('switched to Read'); }
   R.mode = m; R.detached = false; R.active = -1;
   renderMode();
   if (m === 'immersive') scrollToSent(curSent(), 0);
@@ -724,8 +745,8 @@ let lastTick = performance.now(), lastChip = 0;
 function beat() {
   const now = performance.now(); const dt = Math.min(5, (now - lastTick) / 1000); lastTick = now;
   if (R && R.engine && R.engine.playing) {
-    if (typeof R.sleep === 'number') { R.sleepLeft -= dt; if (R.sleepLeft <= 0) { R.sleep = null; R.engine.pause(); toast('Sleep timer ended.'); } }
-    if (R.sleep === 'eoc') { const { c } = chapterAtTime(curTime()); if (R.eocEnd == null) R.eocEnd = c.b; if (curTime() >= R.eocEnd - 0.15) { R.sleep = null; R.eocEnd = null; R.engine.pause(); toast('Paused at the end of the chapter.'); } }
+    if (typeof R.sleep === 'number') { R.sleepLeft -= dt; if (R.sleepLeft <= 0) { R.sleep = null; R.engine.pause('sleep timer'); toast('Sleep timer ended.'); } }
+    if (R.sleep === 'eoc') { const { c } = chapterAtTime(curTime()); if (R.eocEnd == null) R.eocEnd = c.b; if (curTime() >= R.eocEnd - 0.15) { R.sleep = null; R.eocEnd = null; R.engine.pause('end of chapter timer'); toast('Paused at the end of the chapter.'); } }
     if (!document.hidden) updateUI('nosheet');
     saveProgress(false);
     updatePositionState();
@@ -750,7 +771,7 @@ function play() {
   R.engine.play();
   updateUI();
 }
-function togglePlay() { if (!R || !R.engine) return; if (R.engine.playing) R.engine.pause(); else play(); }
+function togglePlay() { if (!R || !R.engine) return; if (R.engine.playing) R.engine.pause('pause button in the app'); else play(); }
 function seekTo(t, dur) {
   if (!R.engine) return;
   const total = (R.meta.audio && R.meta.audio.duration) || R.engine.dur || 0;
@@ -797,7 +818,8 @@ function setupMediaSession() {
   const ms = navigator.mediaSession;
   nowPlaying(); makeArt(R.meta.id).then(nowPlaying);
   const h = (a, f) => { try { ms.setActionHandler(a, f); } catch (e) {} };
-  h('play', () => play()); h('pause', () => R && R.engine.pause());
+  h('play', () => play()); h('pause', () => { alog('pause pressed on the lock screen, car or headphones'); if (R) R.engine.pause('lock screen, car or headphones pause'); });
+  h('play', () => { alog('play pressed on the lock screen, car or headphones'); play(); });
   h('seekbackward', () => skip(-1)); h('seekforward', () => skip(1));
   h('seekto', d => d && d.seekTime != null && seekTo(d.seekTime));
   h('previoustrack', () => { const { i, L, c } = chapterAtTime(curTime()); seekTo(curTime() - c.a > 3 || i === 0 ? c.a : L[i - 1].a); });
@@ -877,6 +899,7 @@ function sheetAudio() {
       <div class="explain">The app listens to the audiobook on this iPhone and finds the moment each word is spoken, so long pauses and changes of pace stay in step. It does the part you're listening to first, all on this iPhone. Keep the app open to finish sooner.</div>
       ${(() => { const c = crashLog(); if (!c.length) return ''; const fmt = x => new Date(x.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); return `<div class="explain" style="margin-top:8px"><b>Crash report</b> (send a screenshot of this): ${c.map(x => esc(fmt(x) + ' · mode ' + x.mode + ' · ' + (x.stage || 'unknown step'))).join('<br>')}<br>${esc(c[c.length - 1].ua || '')} · build ${BUILD}</div>`; })()}
       ${st && st.state === 'error' ? `<button class="chip-btn" style="margin-top:10px;margin-right:8px" data-act="sync-retry" data-id="${R.meta.id}">Try again</button>` : ''}<button class="chip-btn" style="margin-top:10px" data-act="resync" data-id="${R.meta.id}">Redo sync from scratch</button>`; })() : ''}
+    ${(() => { const l = audioLog(); if (!l.length) return ''; const tm = x => new Date(x).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }); return `<details class="explain" style="margin-top:16px"><summary><b>Audio log</b> — if the audio stops, open this and send a screenshot</summary><div style="margin-top:6px">${l.slice(-15).reverse().map(([t, w]) => esc(tm(t) + ' · ' + w)).join('<br>')}<br>build ${BUILD}</div></details>`; })()}
   ` });
 }
 function sheetContents(tab) {
@@ -1118,13 +1141,14 @@ seekEl.addEventListener('pointerup', seekUp); seekEl.addEventListener('pointerca
 seekEl.addEventListener('keydown', e => { if (e.key === 'ArrowLeft') skip(-1); if (e.key === 'ArrowRight') skip(1); });
 
 // save when the app goes to the background
-document.addEventListener('visibilitychange', () => { if (document.hidden) saveProgress(true); });
+document.addEventListener('visibilitychange', () => { alog(document.hidden ? 'app went to background' + (R && R.engine && R.engine.playing ? ' while playing' : '') : 'app back on screen' + (R && R.engine && R.engine.playing ? ' (still playing)' : '')); if (document.hidden) saveProgress(true); });
 window.addEventListener('pagehide', () => saveProgress(true));
 
 /* =========================================================
    boot
    ========================================================= */
 (async function boot() {
+  alog('app started · build ' + BUILD);
   loadDemoMeta();
   for (let n = 0; ; n++) {
     try { await refreshBooks(); break; }

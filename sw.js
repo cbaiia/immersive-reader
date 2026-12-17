@@ -1,8 +1,8 @@
-﻿// The app starts from the copy saved on the phone, never from the network, so it opens offline and
+// The app starts from the copy saved on the phone, never from the network, so it opens offline and
 // when GitHub is down. Each version is saved as one complete set; a new version (a changed CACHE
 // below) downloads in the background and takes over only when every file has arrived.
 // RELEASING: bump CACHE every time any app file changes, and upload this file last.
-const CACHE = 'immersive-v10';
+const CACHE = 'immersive-v11';
 const LIBS = 'immersive-libs'; // fonts, speech library, word list: kept across versions
 const SHELL = ['./', 'index.html', 'styles.css', 'js/app.js', 'js/lib.js', 'js/demo.js', 'js/sync.js', 'js/align.js', 'js/asr.js', 'js/decode.js', 'js/sync-worker.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
